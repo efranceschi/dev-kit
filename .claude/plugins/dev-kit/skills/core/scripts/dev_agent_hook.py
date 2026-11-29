@@ -32,6 +32,11 @@ Reads the hook payload from stdin.
   round), duration and tokens (from the subagent's own transcript). The `Slot:` line binds the agent id to its slot
   in .dev/run/agent-slots.json, for the file fence (dev_fence.py, conventions.md §17).
 
+- PostToolUse of Bash: when the command is an improvised script (python -c, node -e, a heredoc, a shell loop, a pipe
+  into jq or an interpreter, or longer than 300 characters), one line in .dev/run/adhoc.jsonl {"ts", "kinds",
+  "length", "tools", "agent"}: the kinds, the length and the names of known tools only (never the command), so
+  `dev_state.py adhoc` can rank which improvised scripts recur and a kit command can replace them (conventions.md §17).
+
 Privacy: only ids, the agent type and the subagent transcript's path are kept; prompts, messages and tool data in the
 payload are ignored.
 It never fails a hook (always exits 0) and does nothing outside a dev-kit project (no .dev/state.json).
@@ -357,6 +362,46 @@ SESSION_STATE = {"UserPromptSubmit": ("working", None), "PostToolUse": ("working
 WAIT_NOTICE = {"permission_prompt": "permission", "elicitation_dialog": "question"}
 
 
+ADHOC_KINDS = (
+    ("python -c", re.compile(r"\bpython[0-9.]*\b(?:\s+-[A-Za-z]+)*\s+-[A-Za-z]*c\b")),
+    ("node -e", re.compile(r"\b(node|deno|bun)\b(?:\s+-[A-Za-z-]+)*\s+-(e|p|-eval|-print)\b")),
+    ("heredoc", re.compile(r"<<-?\s*['\"]?[A-Za-z_]+")),
+    ("loop", re.compile(r"\b(for|while|until)\b[^;\n]*;\s*do\b")),
+    ("pipe to jq", re.compile(r"\|\s*jq\b")),
+    ("pipe to interpreter", re.compile(r"\|\s*(python[0-9.]*|node|perl|ruby|awk)\b")),
+    ("inline awk/perl", re.compile(r"\b(awk|perl\s+-[A-Za-z]*e|ruby\s+-e)\s+['\"][^'\"]{60,}")),
+)
+ADHOC_LONG = 300
+KNOWN_TOOLS = re.compile(r"(?<![\w./-])(python[0-9.]*|node|deno|bun|jq|awk|sed|perl|ruby|bash|sh|curl|grep|rg|find|xargs|git|npm|"
+                         r"npx|pnpm|yarn|pip|pytest|gh|docker|sqlite3|psql|dev_[a-z_]+\.py)(?![\w-])")
+
+
+def adhoc_kinds(cmd: str) -> list[str]:
+    kinds = [k for k, pat in ADHOC_KINDS if pat.search(cmd)]
+    if len(cmd) > ADHOC_LONG:
+        kinds.append("long")
+    return kinds
+
+
+def record_adhoc(dev: Path, payload: dict) -> None:
+    """One line per improvised script a Bash call ran: kinds, length, known tool names, agent; never the command."""
+    ti = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    cmd = str(ti.get("command") or "")
+    kinds = adhoc_kinds(cmd) if cmd else []
+    if not kinds:
+        return
+    tools = sorted({os.path.basename(m.group(1)) for m in KNOWN_TOOLS.finditer(cmd)})
+    rec = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "kinds": kinds, "length": len(cmd),
+           "tools": tools[:12], "agent": tok(payload.get("agent_type")) or "main"}
+    p = dev / "run" / "adhoc.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.exists() and p.stat().st_size > MAX_BYTES:
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-KEEP_LINES:]
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with p.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
 def session_signal(payload: dict) -> tuple[str, str | None] | None:
     """The state a hook event says the session is in, or None when it says nothing about it."""
     name = payload.get("hook_event_name")
@@ -424,6 +469,11 @@ def main() -> int:
                     emit_agent_event(dev, EVENTS[name], payload)
                 except Exception:  # noqa: BLE001 - the session log must never break a hook
                     pass
+        if name == "PostToolUse" and payload.get("tool_name") == "Bash":
+            try:
+                record_adhoc(dev, payload)
+            except Exception:  # noqa: BLE001 - the measurement must never break a hook
+                pass
         if name == "PreToolUse" and payload.get("tool_name") in AGENT_TOOLS:
             try:
                 note_pending(dev, payload)

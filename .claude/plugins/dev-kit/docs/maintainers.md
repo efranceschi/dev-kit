@@ -24,7 +24,8 @@ How the plugin is built, tested and documented. Users do not need this page.
     scripts/dev_ids.py           the one definition of every id (patterns, canonical forms, order, next free number;
                                  conventions §3): every script and the board use it, the lint refuses id patterns elsewhere
     scripts/dev_state.py         state: init, sync-plan, ids, next, start, done, block, unblock, drop, add-task, add-question,
-                                 qa-close (a QA round's bookkeeping in one command), land (integrate a delegated task), selfcheck, fix-tasks, conventions (print sections), freeze, affected, hard-floor, ci, debt, gate, review, checkpoint, artifact, stale, xref, tests, ledger, brief, tier, set-risk, risk-profile,
+                                 qa-plan, audit-brief, qa-baseline, hard-floor run (a QA round prepared with no model),
+                                 qa-close (a QA round's bookkeeping in one command), get (one field of status --json), adhoc, land (integrate a delegated task), selfcheck, fix-tasks, conventions (print sections), freeze, affected, hard-floor, ci, debt, gate, review, checkpoint, artifact, stale, xref, tests, ledger, brief, tier, set-risk, risk-profile,
                                  risk-report, lock, qa-watch, job (long commands under a supervisor), strings, contrast, set, status, issues (add-issue, issue, pull-issues, cooldown, backlog),
                                  preview, deploy, cleanup, event, feedback, telemetry, tip, tips, notify,
                                  plan edits (move-task, new-milestone, reorder, plan-apply --ops), answer-question, release-record;
@@ -39,6 +40,9 @@ How the plugin is built, tested and documented. Users do not need this page.
     scripts/dev_router.py        model/effort router with feedback loops over .dev/router.json: route, observe, learn, explain,
                                  untune, reset, with auto-tune from escalations (conventions §9 "Router"); dev_state.py calls it on start, done, block, reopen and gate
     scripts/dev_score.py         0–100 score per dimension (low cap, dedupe, delta mode, legacy findings ignored)
+    scripts/dev_qaprep.py        QA round preparation used by qa-plan, qa-baseline and hard-floor run: auditor selection on
+                                 the changed files, checklists and ledger context per auditor, architecture.md §8 commands,
+                                 the secret scan and the dependency audit (imported by dev_state.py; no command line)
     scripts/dev_ledger.py        work ledger: fingerprints of verified work, incremental plans, spot checks (conventions §18)
     scripts/dev_telemetry.py     allowlisted session log, stage grades (imported by the other scripts)
     scripts/dev_cost.py          token usage and estimated cost from Claude Code transcripts
@@ -59,7 +63,8 @@ How the plugin is built, tested and documented. Users do not need this page.
     scripts/dev_diagram.py       /dev-kit:diagram: checks the model docs/diagrams/architecture.json and draws it as an SVG
                                  in draw.io's style and a .drawio file (no draw.io needed); check: current or out of date
     scripts/dev_agent_hook.py    hook handler: board's live agents (.dev/run/agents.jsonl), what each session is doing
-                                 (.dev/run/sessions/, for spog), session title, notifications
+                                 (.dev/run/sessions/, for spog), session title, notifications, and the kind of every
+                                 improvised Bash script (.dev/run/adhoc.jsonl, never its text; `dev_state.py adhoc`)
     scripts/dev_ui.py            Claude Code interface: spinner tips and status line in .claude/settings.local.json
     scripts/dev_statusline.py    the status line itself (read-only, one line, silent outside a dev-kit project)
     shared/conventions.md        the rules every skill and agent follows (§0–§21)

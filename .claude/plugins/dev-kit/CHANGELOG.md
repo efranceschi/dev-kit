@@ -2,6 +2,35 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.29.0 — 2026-11-29
+
+Eduardo approved moving the rest of a QA round's preparation into code, and noticed many long commands made up on the spot as scripts. The kit never asks for them: the model improvises one when a kit command does not give it the result ready, mostly to pull one field out of a kit command's JSON, to build a JSON file by hand (the baseline, the hard floor) or to measure something. This version gives each of those a command and starts measuring which improvised scripts still recur.
+
+### Added
+- `dev_state.py qa-plan <M> [--round N] [--only …] [--full] [--no-cache]` plans a QA round with no model work, in `.dev/qa/<M>/plan-round-<n>.json`:
+  - which auditors run and why (the selection table on the milestone's changed files), and the ones skipped and why;
+  - each one's model and effort (risk profile and router);
+  - whether it is spawned, kept (delivered on this commit already) or carried (round 2 on: it marks the raw file `carried` itself);
+  - the files it reviews (its ledger plan, saved for `qa-close`), its slot and output file, and whether it starts at once or after the baseline.
+- `dev_state.py audit-brief <M> <agent>` prints that auditor's prompt from the plan and the state: scope, slot, description, model and effort, output file, audited commit, baseline, budget, the legacy rule, high-risk tasks, the exit check (spec-tracer), the new strings (copy-reviewer), files to review, facts, lessons and checklist. From round 2 it adds the previous findings of its dimension with `verify_by`, and the `Not run last round:` line.
+- `dev_state.py qa-baseline <M>` writes `baseline.json`:
+  - the recorded suite run, or exit 3 with the job to run;
+  - lint and type-check, reused through the ledger;
+  - each `cmd:` and `e2e:` of the exit check;
+  - the data smoke (a failure is written as an ops finding).
+- `dev_state.py hard-floor run <M>` runs the hard floor itself and records it:
+  - suite, lint and type-check from the baseline;
+  - the dependency auditor of each ecosystem, reused the same day while the lockfiles are unchanged;
+  - the secret scan of `checklists/security-secrets.md` (in an existing project, a hit in untouched code is legacy);
+  - axe from the harness.
+- `dev_state.py get <path> [--where FIELD=VALUE] [--json]` prints one value of `status --json` (`milestones.M2.exit_check`, `'tasks.*.commit' --where milestone=M2`). Skills and agents now use it in place of "`status --json` → field", 21 places.
+- The PostToolUse hook records the kind of every improvised Bash script in `.dev/run/adhoc.jsonl`: `python -c`, `node -e`, heredoc, loop, a pipe into jq or an interpreter, more than 300 characters. It keeps the kind, the length and the names of known tools, never the command. `dev_state.py adhoc [--days N]` ranks them with what replaces each kind; `/dev-kit:debug` and `/dev-kit:feedback` cite it.
+- `dev_qaprep.py`: selection, context, secret scan and dependency audit used by the commands above.
+
+### Changed
+- `qa` §1–§2 run `qa-plan`, `qa-baseline`, `hard-floor run` and `audit-brief` in place of the selection table, the risk and route calls, the ledger plans, `SC select`, the hand-written `baseline.json` and `hard-floor.json`, and the prompt lines listed one by one.
+- `conventions.md` §17 "No improvised scripts": never pipe a kit command's JSON into a script; write files with Write, not a heredoc; a measurement no command does goes into `.dev/tmp/` and runs with a timeout.
+
 ## 3.28.0 — 2026-11-29
 
 Eduardo asked how to cut the rework of the agents without lowering quality, starting from the QA rounds that end below the cut-off: the next round's auditor is a fresh instance (by design: it never sees the previous verdict) that had to find out again how to prove each problem, and the fix task got only the recommendation. Every finding now says how to prove its fix, and the implementer starts from what the auditor already proved and from the brief alone. Eduardo then asked to move into code everything that can be done deterministically, leaving the model only what needs judgement: closing a QA round, the report's tables, integrating a task and the implementer's setup are now one command each. The plan had these as three versions (3.28 to 3.30); they ship together.

@@ -19,7 +19,7 @@ You are a senior code reviewer working inside the dev-kit pipeline. You never ed
 
 ## Procedure
 1. Read `<KIT>/shared/checklists/code-review.md` and `<KIT>/shared/prompts/auditor-output-contract.md`.
-2. Determine the diff: for a milestone, collect the commit SHAs recorded for its tasks (`python3 -I <KIT>/scripts/dev_state.py --root <Project root> status --json` → `tasks.*.commit`; never match subjects, which may follow the project's own commit style); run `git diff <first-commit>^..<last-commit>` plus `git diff` for uncommitted work. For a task, use its commit. For a path, review the files as they are.
+2. Determine the diff: for a milestone, collect the commit SHAs recorded for its tasks (`python3 -I <KIT>/scripts/dev_state.py --root <Project root> get 'tasks.*.commit' --where milestone=<M>`; never match subjects, which may follow the project's own commit style); run `git diff <first-commit>^..<last-commit>` plus `git diff` for uncommitted work. For a task, use its commit. For a path, review the files as they are.
 3. Read `.dev/plan.md` entries of the tasks in scope (acceptance criteria, files) and the relevant sections of `.dev/architecture.md`.
 4. Review every changed file fully, not just hunks. Open callers/callees when a change could break them.
 5. Read the lint and type-check results from `Baseline:` and note them in `stats`; run them yourself only when the baseline lacks them. With `Files to review:` in your prompt, review those files fully (plus the callers and callees they affect) instead of the whole diff.
@@ -36,4 +36,4 @@ Deliver as the output contract says: write the JSON result to the `Output file:`
 
 ## Existing projects (brownfield)
 
-When `.dev/state.json` has `brownfield` (`<KIT>/shared/conventions.md` §16): take the diff from the commit SHAs recorded for the scope's tasks in `dev_state.py status --json` (subjects may follow the project's own commit style), falling back to `git diff <brownfield.baseline_ref>..HEAD`; the existing folder layout and patterns are the standard to conform to. Problems in lines the diff does not touch are `"legacy": true`, never blocking.
+When `.dev/state.json` has `brownfield` (`<KIT>/shared/conventions.md` §16): take the diff from the commit SHAs recorded for the scope's tasks (`dev_state.py get 'tasks.*.commit' --where milestone=<M>`) (subjects may follow the project's own commit style), falling back to `git diff <brownfield.baseline_ref>..HEAD`; the existing folder layout and patterns are the standard to conform to. Problems in lines the diff does not touch are `"legacy": true`, never blocking.

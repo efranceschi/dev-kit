@@ -59,6 +59,12 @@ Subcommands
   land T        integrate a delegated task with no model: slot apply, shared-file check, lint, type-check, affected
                 tests (--test), facts of the report, commit in autonomy.commit_style, done, worktree removed
   selfcheck T   the task's ACs that no test names (implementer step 4b), from its worktree or the checkout
+  qa-plan M     plan a QA round with no model: auditors that run and why (and the skipped ones), model/effort,
+                spawn/keep/carry, files to review (ledger plans saved for qa-close), slots; writes plan-round-<n>.json
+  audit-brief M AGENT  the prompt of one auditor of the planned round (files, baseline, facts, previous findings)
+  qa-baseline M the round's shared baseline: suite (recorded run), lint, type-check, exit_check runs, data smoke
+  adhoc         the improvised scripts the hook recorded (kinds and tool names only), ranked, with their replacement
+  get PATH…     one value of `status --json` by dotted path (milestones.M2.exit_check), never a piped script
   qa-close M --round N  close a QA round with no model: check, score, consolidate, cleanup, facts, ledger, legacy
                 issues, challenges owed, fix tasks (and the mediums a minimum needs), report tables (qa §3-§4)
   fix-tasks     one fix task per blocking finding of a findings file (--from --milestone; idempotent)
@@ -72,7 +78,8 @@ Subcommands
                 (--dry-run shows them)
   gate M        set milestone gate: passed | pending | skipped (passed needs --score >= cut-off, the hard floor,
                 a green CI when required and, with an exit_check, `exit: pass` in scores.json; conventions §7)
-  hard-floor M  record the round's deterministic checks (--from JSON): each failure becomes a hard_floor:<check> fix
+  hard-floor M  record the round's deterministic checks (--from JSON): each failure becomes a hard_floor:<check> fix task;
+                `hard-floor run M` runs them itself (baseline, dependency auditor, secret scan) and records them
   ci ACTION M   check | record (--sha --status success|failure|pending|none [--url]) | status: CI as the gate's verdict
   debt ACTION   status [--json] | decide promote|accept|cooldown: deferred debt above the cap
   artifact mark NAME  record that an artifact (brief|prd|architecture|ux|ui|plan|all) is up to date with its upstream
@@ -121,6 +128,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -136,6 +144,8 @@ import dev_telemetry as tel  # noqa: E402
 import dev_ledger as led  # noqa: E402
 import dev_risk as risk  # noqa: E402
 import dev_router as router  # noqa: E402
+import dev_qaprep as qaprep  # noqa: E402
+import dev_score as score_mod  # noqa: E402
 
 STATE_VERSION = 2  # 2 = 3.0: planned releases always, a managed .dev/.gitignore (migrate_state)
 # Project lifecycle (conventions.md §19): derived from the artifacts, reviews, milestones, issues and releases,
@@ -4862,6 +4872,12 @@ def cmd_hard_floor(store: Store, a: argparse.Namespace) -> None:
     """Record the deterministic checks of a round (§7): `{"tests": {"status": "pass"}, "deps": {"status": "fail",
     "severity": "high", "detail": "lodash CVE-…"}, "a11y": {"status": "n/a", "reason": "no UI"}}`. Each failure
     becomes one fix task with source hard_floor:<check> (one per check, reused while open)."""
+    if a.milestone == "run":
+        if not getattr(a, "run_milestone", None):
+            fail("usage: hard-floor run M")
+        return cmd_hard_floor_run(store, argparse.Namespace(milestone=a.run_milestone, timeout=a.timeout, no_cache=a.no_cache))
+    if not a.from_file:
+        fail("hard-floor M needs --from FILE (or use `hard-floor run M`)")
     store.load()
     ms = store.milestones().get(a.milestone)
     if ms is None:
@@ -4931,6 +4947,552 @@ def floor_problems(ms: dict) -> list[tuple[str, bool]]:
             out.append((f"hard floor: {n} fails" + (f" ({c['severity']})" if c.get("severity") else "")
                         + (f" -> {c['task']}" if c.get("task") else ""), not hard))
     return out
+
+
+# --------------------------------------------------------------------------- QA round preparation (qa §1-§2, no model work)
+
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def milestone_base(store: Store, m: str) -> str:
+    """The commit before the milestone's first task commit; an existing project with no task committed yet uses its
+    baseline_ref; otherwise the empty tree (everything is new)."""
+    shas = [t["commit"] for t in store.tasks().values() if t.get("milestone") == m and t.get("commit")]
+    order = (_git(store, "rev-list", "HEAD") or "").split()
+    pos = {s: i for i, s in enumerate(order)}
+    known = [s for s in shas if s in pos]
+    if known:
+        first = max(known, key=lambda s: pos[s])
+        return _git(store, "rev-parse", "--verify", "-q", f"{first}^") or EMPTY_TREE
+    ref = (store.state.get("brownfield") or {}).get("baseline_ref")
+    return (_git(store, "rev-parse", "--verify", "-q", ref) if ref else None) or EMPTY_TREE
+
+
+def changed_since(store: Store, base: str) -> list[str]:
+    out = _git(store, "diff", "--name-only", base, "HEAD", "--", ".", ":(exclude).dev") or ""
+    return [f for f in out.splitlines() if f.strip() and (store.root / f).exists()]
+
+
+def tracked_files(store: Store) -> list[str]:
+    return [f for f in (_git(store, "ls-files") or "").splitlines() if f.strip()]
+
+
+def qa_plan_path(store: Store, m: str, n: int) -> Path:
+    return store.dev / "qa" / m / f"plan-round-{n}.json"
+
+
+def latest_qa_plan(store: Store, m: str, n: int | None) -> dict:
+    qa = store.dev / "qa" / m
+    if n is None:
+        rounds = sorted((int(p.stem.rsplit("-", 1)[1]) for p in qa.glob("plan-round-*.json") if p.stem.rsplit("-", 1)[1].isdigit()))
+        if not rounds:
+            fail(f"no QA plan for {m}: run `dev_state.py qa-plan {m}` first")
+        n = rounds[-1]
+    try:
+        return json.loads(qa_plan_path(store, m, n).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        fail(f"no QA plan for {m} round {n}: run `dev_state.py qa-plan {m} --round {n}` first")
+    return {}
+
+
+def dimension_files(agent: str, changed: list[str]) -> list[str]:
+    dim = score_mod.AUDITOR_DIMENSION.get(agent)
+    if dim in score_mod.CODE_DIMENSIONS:
+        return [c for c in changed if not score_mod.NON_CODE.search(c)]
+    pat = score_mod.DIMENSION_FILES.get(dim)
+    return [c for c in changed if pat and re.search(pat, c)]
+
+
+def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
+    """Plan one QA round with no model work (qa §1.3-§1.4 and §2): the auditors that run and why (the selection
+    table on the milestone's changed files), the ones skipped and why, each one's model and effort (risk profile and
+    router), what each reviews (a ledger plan saved for qa-close), whether it is spawned, kept (delivered on this
+    commit already) or carried (round 2 on: nothing new in its dimension; its raw file is marked carried here), its
+    slot, output file and start (at once, or after the baseline). Writes .dev/qa/<M>/plan-round-<n>.json, which
+    `audit-brief` turns into each auditor's prompt. Run it again to plan the round again."""
+    store.load()
+    m = a.milestone
+    ms = store.milestones().get(m)
+    if ms is None:
+        fail(f"unknown milestone {m}")
+    n = a.round or int(ms.get("qa_runs") or 0) + 1
+    head = _git(store, "rev-parse", "HEAD")
+    if not head:
+        fail("qa-plan needs a git repository with at least one commit")
+    base = milestone_base(store, m)
+    changed = changed_since(store, base)
+    tracked = tracked_files(store)
+    bf = store.state.get("brownfield") or {}
+    first_new = not bf and next(iter(store.milestones()), None) == m
+    try:
+        sel, skipped = qaprep.select(changed, first_new=first_new, brownfield=bool(bf), has_db=qaprep.has_db(store.root, tracked),
+                                     has_ui=qaprep.has_ui(store.root, tracked), perf_targets=qaprep.perf_targets(store.root),
+                                     only=_csv(a.only) or None)
+    except ValueError as e:
+        fail(str(e))
+    qa = store.dev / "qa" / m
+    raw = qa / "raw"
+    (qa / "plans").mkdir(parents=True, exist_ok=True)
+    raw.mkdir(parents=True, exist_ok=True)
+    try:
+        prof = risk.risk_profile(store, m)
+    except Exception:  # noqa: BLE001 - a plan without risk data still runs every auditor on its base arm
+        prof = {"high_risk_tasks": [], "seams": []}
+    actions: dict[str, tuple[str, str]] = {}
+    keep = {} if a.full else score_mod.delivered(raw, head)
+    agents = [x["agent"] for x in sel]
+    if n > 1 and not a.full:
+        prev_findings = qa / f"findings-round-{n - 1}.json"
+        prev_plan = qa_plan_path(store, m, n - 1)
+        since = None
+        try:
+            since = json.loads(prev_plan.read_text(encoding="utf-8")).get("audited_commit")
+        except (OSError, json.JSONDecodeError):
+            pass
+        try:
+            previous = score_mod.load_previous(prev_findings) if prev_findings.exists() else []
+        except (OSError, ValueError, json.JSONDecodeError):
+            previous = []
+        if since and prev_findings.exists():
+            res = score_mod.select(agents, previous, changed_since(store, since), keep)
+            actions.update({x["auditor"]: ("spawn", x["why"]) for x in res["rerun"]})
+            actions.update({x["auditor"]: ("keep", x["why"]) for x in res["keep"]})
+            actions.update({x: ("carry", "no open finding and nothing in its dimension changed") for x in res["carry"]})
+    for x in agents:
+        if x not in actions:
+            actions[x] = ("keep", "already delivered on this commit") if x in keep else ("spawn", "first round" if n == 1 else "re-run")
+    rows, slot = [], 0
+    inc = (store.state.get("autonomy") or {}).get("incremental") or {}
+    last_gate = bool(inc.get("full_on_last_gate")) and list(store.milestones())[-1] == m
+    for x in sel:
+        ag = x["agent"]
+        dim = score_mod.AUDITOR_DIMENSION[ag]
+        act, why_act = actions[ag]
+        try:
+            r = router.route_audit(store, ag, m)
+            model, effort = r["final_model"], r["final_effort"]
+        except Exception:  # noqa: BLE001
+            model, effort = risk.AGENT_BASE.get(ag, "sonnet/medium").split("/")
+        row = {"agent": ag, "dimension": dim, "why": x["why"], "action": act, "action_why": why_act, "model": model,
+               "effort": effort, "heavy": ag in qaprep.HEAVY, "start": "after_baseline" if ag in qaprep.ENVIRONMENT else "now",
+               "output": f".dev/qa/{m}/raw/{ag}.json", "files_review": [], "reused": 0, "spot": 0}
+        if act == "carry":
+            p = raw / f"{ag}.json"
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and not data.get("carried"):
+                    data["carried"] = True
+                    atomic_write(p, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            except (OSError, json.JSONDecodeError):
+                row["action"], row["action_why"] = "spawn", "no previous result to carry"
+        if row["action"] == "spawn":
+            slot += 1
+            row["slot"] = slot
+            files = dimension_files(ag, changed)
+            if files:
+                lst = qa / "plans" / f"files-{dim}.txt"
+                atomic_write(lst, "\n".join(files) + "\n")
+                ctx = qaprep.checklist_paths(ag) + [c for c in qaprep.CONTEXT.get(ag, []) if (store.root / c).exists()]
+                ns = argparse.Namespace(action="plan", prefix=f"audit:{dim}", files=None, files_from=str(lst), context=",".join(ctx),
+                                        salt=f"tier:{model}", shared=None, seed=f"{m}-r{n}", spot_pct=None, json=True,
+                                        no_cache=bool(a.full or a.no_cache or last_gate), findings_from=None,
+                                        save=f".dev/qa/{m}/plans/audit-{dim}.json", key=None, ref=None, note=None, result=None, target=None)
+                out, err = _sub(store, cmd_ledger, ns)
+                if err:
+                    fail(f"ledger plan for {ag}: {err}")
+                res = json.loads(out)
+                row["files_review"] = [r["unit"] for r in res["review"]]
+                row["reused"], row["spot"] = len(res["reuse"]), len(res["spot"])
+        rows.append(row)
+    plan = {"milestone": m, "round": n, "audited_commit": head, "base": base, "changed": len(changed), "at": now(),
+            "brownfield_ref": bf.get("baseline_ref"), "high_risk_tasks": prof.get("high_risk_tasks") or [],
+            "seams": prof.get("seams") or [], "max_heavy": max(1, (os.cpu_count() or 1) // 3),
+            "budget_min": watchdog(store)["auditor_budget_min"], "full": bool(a.full), "auditors": rows, "skipped": skipped}
+    atomic_write(qa_plan_path(store, m, n), json.dumps(plan, indent=2, ensure_ascii=False) + "\n")
+    store.event("qa_plan", scope=m, round=n, spawn=sum(1 for r in rows if r["action"] == "spawn"),
+                keep=sum(1 for r in rows if r["action"] == "keep"), carry=sum(1 for r in rows if r["action"] == "carry"),
+                skipped=len(skipped))
+    if a.json:
+        print(json.dumps(plan, indent=2, ensure_ascii=False))
+        return
+    print(f"{m} QA round {n} on {head[:7]} ({len(changed)} changed file(s) since {base[:7]}); heavy auditors at most {plan['max_heavy']} at a time")
+    for r in rows:
+        print(f"  {r['action']:5} {r['agent']} ({r['why']}; {r['action_why']})"
+              + (f" slot {r['slot']} · {r['model']}/{r['effort']} · {'after the baseline' if r['start'] == 'after_baseline' else 'at once'}"
+                 f" · review {len(r['files_review'])}, reuse {r['reused']}" if r["action"] == "spawn" else ""))
+    for s in skipped:
+        print(f"  skip  {s['agent']} ({s['why']})")
+    print(f"prompts: dev_state.py audit-brief {m} <agent> · plan: {qa_plan_path(store, m, n).relative_to(store.root)}")
+
+
+def cmd_audit_brief(store: Store, a: argparse.Namespace) -> None:
+    """The prompt of one auditor of a planned QA round (qa §2), from the plan `qa-plan` wrote and the state: scope,
+    slot, output file, model and effort, files to review, baseline, facts, lessons, and from round 2 the previous
+    findings of its dimension with what it did not run last round."""
+    store.load()
+    m = a.milestone
+    if m not in store.milestones():
+        fail(f"unknown milestone {m}")
+    plan = latest_qa_plan(store, m, a.round)
+    ag = qaprep.auditor_name(a.agent) or a.agent
+    row = next((r for r in plan["auditors"] if r["agent"] == ag), None)
+    if row is None:
+        fail(f"{ag} is not in the plan of {m} round {plan['round']} ({', '.join(r['agent'] for r in plan['auditors'])})")
+    if row["action"] != "spawn":
+        print(f"{ag} is not spawned this round ({row['action']}: {row['action_why']})")
+        sys.exit(3)
+    kit = Path(__file__).resolve().parents[1]
+    n = plan["round"]
+    ms = store.milestones()[m]
+    auto = store.state.get("autonomy") or {}
+    out = [f"Kit root: {kit}", f"Project root: {store.root}", f"Scope: {m}", f"Slot: {row['slot']}",
+           f"Agent description: {m} QA {row['dimension']}", f"Model: {row['model']} · effort: {row['effort']} (pass both in the Agent call)",
+           f"Output file: {row['output']}", f"Language for prose: {store.state.get('language') or 'en'}",
+           f"Audited commit: {plan['audited_commit']}", f"Baseline: .dev/qa/{m}/baseline.json",
+           f"Time budget: {plan['budget_min']} min", f"Isolation: follow {kit}/shared/prompts/resource-isolation.md"]
+    if plan.get("brownfield_ref"):
+        out += [f"Existing project, baseline {plan['brownfield_ref']}: audit only `git diff {plan['brownfield_ref']}..HEAD`; a "
+                "problem that exists only in untouched code is reported with \"legacy\": true (conventions.md §16)."]
+    if plan.get("high_risk_tasks"):
+        out += [f"High-risk tasks: {', '.join(plan['high_risk_tasks'])} (check the seams between them first)"
+                + (f"; seams: {', '.join(f'{x}→{y}' for x, y in plan['seams'])}" if plan.get("seams") else "")]
+    if ag in ("visual-reviewer", "a11y-auditor", "performance-auditor"):
+        out += [f"may_run_servers: {str(bool(auto.get('may_run_servers', True))).lower()}"]
+    if ag in qaprep.ENVIRONMENT:
+        busy = [str(j["name"]) for j in jobs_all(store) if j.get("state") == "running"]
+        out += ["A job is running (a write load may be): " + ", ".join(busy) if busy else "No job is running."]
+    if ag == "spec-tracer":
+        ec = ms.get("exit_check")
+        out += [f"Exit check: {'; '.join(f'{k}: {v}' for k in EXIT_KINDS for v in (ec or {}).get(k, []))}" if ec
+                else "Exit check: none (a release fixes or maintenance milestone)"]
+    if ag == "copy-reviewer":
+        txt, err = _sub(store, cmd_strings, argparse.Namespace(since=plan["base"], json=False, worktree=False))
+        if not err and txt.strip():
+            out += ["", "New user-facing strings (dev_state.py strings):", txt.rstrip()]
+    out += ["", f"Files to review ({len(row['files_review'])}):"] + [f"  - {f}" for f in row["files_review"]]
+    out += [f"Reused (verified unchanged): {row['reused']}"]
+    if n > 1:
+        prev = store.dev / "qa" / m / f"findings-round-{n - 1}.json"
+        try:
+            items = score_mod.load_previous(prev) if prev.exists() else []
+        except (OSError, ValueError, json.JSONDecodeError):
+            items = []
+        mine = [f for f in items if score_mod.finding_dimension(f) == row["dimension"]]
+        if mine:
+            out += ["", "Previous findings of your dimension (delta mode: report each as closed or open in `previous`; verify "
+                    "them, do not take them as verdicts):"]
+            for f in mine:
+                where = f"{f.get('file') or '-'}" + (f":{f['line']}" if f.get("line") not in (None, "") else "")
+                out += [f"  - {f.get('id')} ({f.get('severity')}) {f.get('title')} · {where}"
+                        + (f" · verify_by: {f['verify_by']}" if f.get("verify_by") else "")]
+        try:
+            last = json.loads((store.dev / "qa" / m / "raw" / f"{ag}.json").read_text(encoding="utf-8"))
+            not_run = ((last.get("stats") or {}).get("not_run") or []) if isinstance(last, dict) else []
+        except (OSError, json.JSONDecodeError):
+            not_run = []
+        if not_run:
+            out += [f"Not run last round: {'; '.join(str(x) for x in not_run)}"]
+    known = facts_for(store, row["files_review"], [])
+    if known:
+        out += ["", "Verified facts of these files (.dev/facts.md; trust them unless a file changed):"]
+        out += [f"  - {k} {f['text']} (evidence: {f['evidence']} @{f.get('sha') or '-'})" for k, f in known]
+    lessons = lesson_lines(store, ag)
+    if lessons:
+        out += ["", f"Lessons for this role in this project (.dev/lessons/{ag}.md):"] + [f"  - {x}" for x in lessons]
+    cl = qaprep.checklist_paths(ag)
+    if cl:
+        out += ["", "Checklist: " + ", ".join(cl)]
+    out += [f"Output contract: {kit}/shared/prompts/auditor-output-contract.md"]
+    print("\n".join(out))
+
+
+def cmd_qa_baseline(store: Store, a: argparse.Namespace) -> None:
+    """The shared baseline of a QA round (qa §2) with no model work: the suite result (a reusable recorded run; none
+    -> exit 3 with the job to run), lint and type-check (reused through the ledger on this commit or run once), each
+    `cmd:` and `e2e:` of the milestone's exit_check, and the data smoke of architecture.md §8 (a failure is written
+    as an ops finding). Writes .dev/qa/<M>/baseline.json. Exit 0 written, 3 the suite must run first."""
+    store.load()
+    m = a.milestone
+    ms = store.milestones().get(m)
+    if ms is None:
+        fail(f"unknown milestone {m}")
+    sha = _git(store, "rev-parse", "HEAD")
+    if not sha:
+        fail("qa-baseline needs a git repository with at least one commit")
+    qa = store.dev / "qa" / m
+    qa.mkdir(parents=True, exist_ok=True)
+    suite_cmd = qaprep.arch_command(store.root, "test")
+    txt, err = _sub(store, cmd_tests, argparse.Namespace(action="lookup", kind="all", sha=None, paths=None, json=True))
+    if err:
+        if suite_cmd:
+            print(f"no reusable suite run on {sha[:7]}: run it as a job, record it, then run qa-baseline again:\n"
+                  f"  dev_state.py job start {m}-suite --cmd \"{suite_cmd}\"\n  dev_state.py job wait {m}-suite\n"
+                  f"  dev_state.py tests record --kind all --passed <n> --failed <n> --command \"{suite_cmd}\" --duration <s>")
+            sys.exit(3)
+        suite = {"status": "n/a", "reason": "no test command in architecture.md §8"}
+    else:
+        r = json.loads(txt)
+        suite = {"status": "pass" if not r.get("failed") else "fail", "passed": r.get("passed"), "failed": r.get("failed"),
+                 "command": r.get("command"), "sha": r.get("sha"), "coverage": r.get("coverage"), "reused": True}
+    base = {"milestone": m, "sha": sha, "at": now(), "suite": suite}
+    recs = led.load(store.dev)
+    for kind, cmd in arch_check_commands(store):
+        key = f"{kind}:{sha}"
+        rec = recs.get(key)
+        if rec and rec.get("result") == "ok":
+            base[kind] = {"status": "pass", "command": cmd, "reused": True}
+            continue
+        res = qaprep.run(cmd, store.root, a.timeout)
+        base[kind] = res
+        if res["status"] in ("pass", "fail"):
+            led.put(store.dev, key, led.fingerprint(store.root, [], [], []), "ok" if res["status"] == "pass" else "findings", None, cmd[:120])
+    for kind in ("lint", "typecheck"):
+        base.setdefault(kind, {"status": "n/a", "reason": f"no {kind} command in architecture.md §8"})
+    ec = ms.get("exit_check") or {}
+    runs = {"cmd": [], "e2e": []}
+    for c in ec.get("cmd") or []:
+        runs["cmd"].append(qaprep.run(c, store.root, a.timeout))
+    e2e = qaprep.arch_command(store.root, "e2e")
+    for t in ec.get("e2e") or []:
+        if e2e:
+            runs["e2e"].append({**qaprep.run(f"{e2e} {shlex.quote(t)}", store.root, a.timeout), "test": t})
+        else:
+            runs["e2e"].append({"test": t, "status": "not_run", "reason": "no e2e command in architecture.md §8"})
+    if ec:
+        base["exit_check"] = {**runs, "acs": ec.get("acs") or []}
+    smoke = qaprep.arch_command(store.root, "smoke")
+    if smoke:
+        res = qaprep.run(smoke, store.root, a.timeout)
+        base["data_smoke"] = res
+        p = qa / "raw" / "data-smoke.json"
+        if res["status"] != "pass":
+            p.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(p, json.dumps({"auditor": "ops-reviewer", "verdict": "fail", "sha": sha, "findings": [
+                {"id": "F-001", "severity": "high", "title": "Data smoke fails", "file": ".dev/architecture.md",
+                 "evidence": f"`{smoke}` -> {res['status']} (exit {res['exit']}): {res['tail'][-400:]}",
+                 "recommendation": "make the data smoke pass (new tables have rows, jobs report ok)",
+                 "verify_by": smoke[:300]}]}, indent=2, ensure_ascii=False) + "\n")
+            base["environment_auditors"] = "skip: the data smoke fails"
+        elif p.exists():
+            p.unlink()
+    ui = any(r["agent"] in qaprep.UI_AUDITORS for r in (latest_qa_plan(store, m, None).get("auditors") or [])) \
+        if list(qa.glob("plan-round-*.json")) else False
+    if ui:
+        base["harness"] = {"shots": f".dev/qa/{m}/shots/", "axe": f".dev/qa/{m}/shots/axe.json",
+                           "note": "run qa:shots and qa:a11y into these paths (qa §2); hard-floor run reads axe.json"}
+    atomic_write(qa / "baseline.json", json.dumps(base, indent=2, ensure_ascii=False) + "\n")
+    store.event("qa_baseline", scope=m, suite=suite["status"], lint=base["lint"]["status"], typecheck=base["typecheck"]["status"])
+    print(f"{m} baseline on {sha[:7]}: suite {suite['status']} · lint {base['lint']['status']} · typecheck {base['typecheck']['status']}"
+          + (f" · exit_check cmd {sum(r['status'] == 'pass' for r in runs['cmd'])}/{len(runs['cmd'])}"
+             f", e2e {sum(r['status'] == 'pass' for r in runs['e2e'])}/{len(runs['e2e'])}" if ec else "")
+          + (f" · data smoke {base['data_smoke']['status']}" if smoke else "")
+          + f"\nwrote .dev/qa/{m}/baseline.json")
+
+
+def _floor_from_run(res: dict, what: str) -> dict:
+    if res.get("status") == "pass":
+        return {"status": "pass", "tool": res.get("command")}
+    if res.get("status") == "n/a":
+        return {"status": "n/a", "reason": res.get("reason") or f"no {what}"}
+    if res.get("status") == "timeout":
+        return {"status": "fail", "severity": "high", "detail": f"{what} timed out", "tool": res.get("command")}
+    return {"status": "fail", "severity": "high", "detail": (res.get("tail") or "")[-200:] or f"{what} fails", "tool": res.get("command")}
+
+
+def cmd_hard_floor_run(store: Store, a: argparse.Namespace) -> None:
+    """`hard-floor run <M>`: the deterministic checks of the round (conventions.md §7) with no model work, from the
+    baseline (suite, lint, type-check, axe) plus the dependency auditor dev_detect_stack.py finds for each ecosystem
+    (reused the same day while the lockfiles are unchanged) and the secret scan of checklists/security-secrets.md.
+    Writes .dev/qa/<M>/hard-floor.json and records it as `hard-floor <M> --from` does."""
+    store.load()
+    m = a.milestone
+    if m not in store.milestones():
+        fail(f"unknown milestone {m}")
+    qa = store.dev / "qa" / m
+    try:
+        base = json.loads((qa / "baseline.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        fail(f"no baseline for {m}: run `dev_state.py qa-baseline {m}` first")
+    sha = _git(store, "rev-parse", "HEAD") or ""
+    if base.get("sha") != sha:
+        fail(f"the baseline of {m} is for {str(base.get('sha'))[:7]}, HEAD is {sha[:7]}: run `dev_state.py qa-baseline {m}` again")
+    checks: dict = {}
+    suite = base.get("suite") or {}
+    checks["tests"] = ({"status": "pass", "tool": suite.get("command")} if suite.get("status") == "pass"
+                       else {"status": "n/a", "reason": suite.get("reason") or "no test suite"} if suite.get("status") == "n/a"
+                       else {"status": "fail", "severity": "critical", "detail": f"{suite.get('failed')} failing test(s)", "tool": suite.get("command")})
+    checks["lint"] = _floor_from_run(base.get("lint") or {"status": "n/a"}, "lint")
+    checks["typecheck"] = _floor_from_run(base.get("typecheck") or {"status": "n/a"}, "type-check")
+    import dev_detect_stack as stack  # noqa: E402 - only this command needs it
+    audit = stack.detect_tools(store.root).get("audit") or {}
+    deps: list[dict] = []
+    for eco, tool, suggest in qaprep.ecosystems(audit):
+        if not tool:
+            deps.append({"status": "n/a", "reason": f"{eco}: no dependency auditor installed" + (f" (install {suggest})" if suggest else "")})
+            continue
+        locks = qaprep.lockfiles(store.root, eco)
+        key = f"deps:{locks[0] if locks else eco}"
+        fp = led.fingerprint(store.root, locks, [], [f"tool:{tool}", f"day:{today()}"])
+        rec = led.load(store.dev).get(key)
+        if not a.no_cache and led.reusable(rec, fp) and rec.get("result") == "ok":
+            deps.append({"status": "pass", "detail": f"{tool}: reused (lockfile unchanged today)", "tool": tool})
+            continue
+        try:
+            r = subprocess.run(["sh", "-c", qaprep.AUDIT_COMMAND.get(tool, tool)], cwd=str(store.root), capture_output=True,
+                               text=True, timeout=a.timeout)
+            res = qaprep.parse_audit(tool, {"status": "pass" if r.returncode == 0 else "fail"}, r.stdout or "")
+        except subprocess.TimeoutExpired:
+            res = {"status": "n/a", "reason": f"{tool} passed {a.timeout}s (network?): run it by hand", "tool": tool}
+        deps.append(res)
+        if res["status"] in ("pass", "fail"):
+            led.put(store.dev, key, fp, "ok" if res["status"] == "pass" else "findings", None, res.get("detail"))
+    fails = [d for d in deps if d["status"] == "fail"]
+    if fails:
+        worst = min(fails, key=lambda d: qaprep.SEV_ORDER.index(d.get("severity") or "high"))
+        checks["deps"] = {"status": "fail", "severity": worst.get("severity"), "detail": "; ".join(d["detail"] for d in fails),
+                          "tool": ", ".join(str(d.get("tool")) for d in fails)}
+    elif any(d["status"] == "pass" for d in deps):
+        checks["deps"] = {"status": "pass", "detail": "; ".join(d.get("detail") or "" for d in deps if d.get("detail") or d.get("reason")),
+                          "tool": ", ".join(str(d.get("tool")) for d in deps if d.get("tool"))}
+    else:
+        checks["deps"] = {"status": "n/a", "reason": "; ".join(d["reason"] for d in deps) if deps else "no dependency manifest"}
+    bf = (store.state.get("brownfield") or {}).get("baseline_ref")
+    scope = set(changed_since(store, bf)) if bf and _git(store, "rev-parse", "--verify", "-q", bf) else None
+    sec = qaprep.secret_scan(store.root, tracked_files(store), scope)
+    if sec["hits"]:
+        checks["secrets"] = {"status": "fail", "severity": "critical", "tool": "dev-kit secret scan",
+                             "detail": "; ".join(f"{h['kind']} in {h['file']}:{h['line']}" for h in sec["hits"][:5])}
+    else:
+        extra = [f"{len(sec['legacy'])} in untouched legacy code"] if sec["legacy"] else []
+        extra += [f"history has {sec['history']} commit(s) with a private key"] if sec["history"] else []
+        checks["secrets"] = {"status": "pass", "tool": "dev-kit secret scan", "detail": "; ".join(extra) or None}
+    axe_p = qa / "shots" / "axe.json"
+    if base.get("harness") and axe_p.exists():
+        try:
+            ax = json.loads(axe_p.read_text(encoding="utf-8"))
+            runs = ax if isinstance(ax, list) else [ax]
+            bad = [v for r in runs if isinstance(r, dict) for v in r.get("violations") or [] if v.get("impact") in ("serious", "critical")]
+            checks["a11y"] = ({"status": "fail", "severity": "critical" if any(v.get("impact") == "critical" for v in bad) else "high",
+                               "detail": ", ".join(sorted({str(v.get("id")) for v in bad}))[:300], "tool": "axe"} if bad
+                              else {"status": "pass", "tool": "axe"})
+        except (OSError, json.JSONDecodeError):
+            checks["a11y"] = {"status": "n/a", "reason": "axe.json is not valid JSON"}
+    else:
+        checks["a11y"] = {"status": "n/a", "reason": "no UI in this milestone" if not base.get("harness") else "the harness wrote no axe.json"}
+    checks = {k: {x: y for x, y in v.items() if y not in (None, "")} for k, v in checks.items()}
+    hf = qa / "hard-floor.json"
+    atomic_write(hf, json.dumps(checks, indent=2, ensure_ascii=False) + "\n")
+    if sec["hints"] or sec["env_committed"] or sec["legacy"]:
+        print("for security-auditor: " + "; ".join(x for x in (
+            f"{sec['hints']} literal(s) assigned to secret-looking names" if sec["hints"] else "",
+            f".env committed: {', '.join(sec['env_committed'])}" if sec["env_committed"] else "",
+            f"legacy secret hits: {', '.join(h['file'] for h in sec['legacy'][:5])}" if sec["legacy"] else "") if x))
+    cmd_hard_floor(store, argparse.Namespace(milestone=m, from_file=str(hf)))
+
+
+def _get_path(obj: object, parts: list[str], where: list[tuple[str, str]] | None = None) -> tuple[bool, object]:
+    """Walk a dotted path; a dict key may itself hold dots (milestone M5.1), so the longest key that matches wins.
+    `*` takes every entry of an object (those whose fields match `where`, when given) and returns key -> value."""
+    if not parts:
+        return True, obj
+    if parts[0] == "*" and isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if where and not (isinstance(v, dict) and all(str(v.get(f)) == val for f, val in where)):
+                continue
+            ok, x = _get_path(v, parts[1:], where)
+            if ok:
+                out[k] = x
+        return True, out
+    if isinstance(obj, dict):
+        for k in range(len(parts), 0, -1):
+            key = ".".join(parts[:k])
+            if key in obj:
+                ok, v = _get_path(obj[key], parts[k:], where)
+                if ok:
+                    return ok, v
+        return False, None
+    if isinstance(obj, list) and parts[0].lstrip("-").isdigit():
+        i = int(parts[0])
+        return _get_path(obj[i], parts[1:], where) if -len(obj) <= i < len(obj) else (False, None)
+    return False, None
+
+
+ADHOC_HINT = {
+    "kit-json": "a kit command's JSON piped into a script: use `dev_state.py get <path>` or the command's own flags",
+    "heredoc": "a heredoc: write the file with Write, or the script into .dev/tmp/ and run it with a timeout",
+    "python -c": "inline Python: a kit command if one exists (conventions.md §17), else a script file in .dev/tmp/",
+    "node -e": "inline JavaScript: a kit command if one exists, else a script file in .dev/tmp/",
+    "loop": "a shell loop: one command per call, or a kit command that takes the list",
+}
+
+
+def cmd_adhoc(store: Store, a: argparse.Namespace) -> None:
+    """Which improvised scripts recur (the hook's .dev/run/adhoc.jsonl: kinds, length, known tools, agent; never the
+    command), ranked, with what replaces each kind, so the next kit command is chosen from data (conventions.md §17)."""
+    p = store.dev / "run" / "adhoc.jsonl"
+    cut = (_clock() - timedelta(days=a.days)).strftime("%Y-%m-%dT%H:%M:%SZ") if a.days else ""
+    recs = []
+    for ln in (p.read_text(encoding="utf-8", errors="replace").splitlines() if p.exists() else []):
+        try:
+            r = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(r, dict) and str(r.get("ts") or "") >= cut:
+            recs.append(r)
+    kinds: dict[str, int] = {}
+    shapes: dict[str, int] = {}
+    agents: dict[str, int] = {}
+    for r in recs:
+        ks = list(r.get("kinds") or [])
+        if any(str(t).startswith("dev_") for t in r.get("tools") or []) and ({"pipe to jq", "pipe to interpreter"} & set(ks)):
+            ks.append("kit-json")
+        for k in ks:
+            kinds[k] = kinds.get(k, 0) + 1
+        sh = " + ".join(sorted(set(ks))) + " · " + (", ".join(r.get("tools") or []) or "-")
+        shapes[sh] = shapes.get(sh, 0) + 1
+        ag = str(r.get("agent") or "main")
+        agents[ag] = agents.get(ag, 0) + 1
+    rank = lambda d: sorted(d.items(), key=lambda x: (-x[1], x[0]))  # noqa: E731
+    res = {"scripts": len(recs), "days": a.days, "kinds": dict(rank(kinds)), "shapes": dict(rank(shapes)[:10]),
+           "agents": dict(rank(agents)), "hints": {k: ADHOC_HINT[k] for k in kinds if k in ADHOC_HINT},
+           "long_share": round(sum(1 for r in recs if "long" in (r.get("kinds") or [])) / len(recs), 2) if recs else 0}
+    if a.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return
+    if not recs:
+        print("no improvised script recorded" + (f" in the last {a.days} day(s)" if a.days else "") + " (the plugin hooks record them)")
+        return
+    print(f"{len(recs)} improvised script(s)" + (f" in the last {a.days} day(s)" if a.days else "")
+          + f" · {res['long_share']:.0%} over 300 characters")
+    for k, v in res["kinds"].items():
+        print(f"  {v:4}  {k}" + (f"  -> {ADHOC_HINT[k]}" if k in ADHOC_HINT else ""))
+    print("most common shapes:")
+    for k, v in res["shapes"].items():
+        print(f"  {v:4}  {k}")
+    print("by agent: " + ", ".join(f"{k} {v}" for k, v in res["agents"].items()))
+
+def cmd_get(store: Store, a: argparse.Namespace) -> None:
+    """One value of `status --json` by its dotted path (`milestones.M2.exit_check`, `autonomy.verify.batch_size`,
+    `tasks.T-003.commit`, `next.task`, `tasks.*.commit --where milestone=M2`), so no step pipes the JSON into an
+    improvised script. A string prints as it is, anything else as JSON (--json: always JSON). Exit 3 when the path
+    does not exist."""
+    where = []
+    for w in a.where or []:
+        f, sep, val = w.partition("=")
+        if not sep or not f:
+            fail(f"--where needs FIELD=VALUE, not {w!r}")
+        where.append((f, val))
+    txt, err = _sub(store, cmd_status, build_parser().parse_args(["status", "--json"]))
+    if err:
+        fail(err)
+    data = json.loads(txt)
+    for path in a.paths:
+        ok, v = _get_path(data, [p for p in path.split(".") if p != ""], where)
+        if not ok:
+            print(f"no value at {path}", file=sys.stderr)
+            sys.exit(3)
+        print(v if isinstance(v, str) and not a.json else json.dumps(v, indent=2 if isinstance(v, (dict, list)) else None, ensure_ascii=False))
 
 
 def ci_provider(store: Store) -> str:
@@ -9741,8 +10303,24 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reason"); s.add_argument("--adopt"); s.add_argument("--force", action="store_true")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("affected"); s.set_defaults(fn=cmd_affected); s.add_argument("--acs", required=True); s.add_argument("--json", action="store_true")
-    s = sub.add_parser("hard-floor"); s.set_defaults(fn=cmd_hard_floor); s.add_argument("milestone")
-    s.add_argument("--from", dest="from_file", required=True, help="JSON file of the checks (- for stdin)")
+    s = sub.add_parser("hard-floor"); s.set_defaults(fn=cmd_hard_floor); s.add_argument("milestone", help="M, or `run M`")
+    s.add_argument("run_milestone", nargs="?", help=argparse.SUPPRESS)
+    s.add_argument("--from", dest="from_file", help="JSON file of the checks (- for stdin)")
+    s.add_argument("--timeout", type=int, default=300, help="run: seconds per dependency auditor (default 300)")
+    s.add_argument("--no-cache", action="store_true", help="run: audit the dependencies again even when reusable")
+    s = sub.add_parser("qa-plan"); s.set_defaults(fn=cmd_qa_plan); s.add_argument("milestone")
+    s.add_argument("--round", type=int); s.add_argument("--only", help="auditors to run (aliases: code, security, tests, spec, ops, data, deps, perf, a11y, visual, copy)")
+    s.add_argument("--full", action="store_true", help="no reuse: every selected auditor reviews every file")
+    s.add_argument("--no-cache", action="store_true", help="no ledger reuse (release)"); s.add_argument("--json", action="store_true")
+    s = sub.add_parser("audit-brief"); s.set_defaults(fn=cmd_audit_brief); s.add_argument("milestone"); s.add_argument("agent")
+    s.add_argument("--round", type=int)
+    s = sub.add_parser("qa-baseline"); s.set_defaults(fn=cmd_qa_baseline); s.add_argument("milestone")
+    s.add_argument("--timeout", type=int, default=600, help="seconds per command (default 600)")
+    s = sub.add_parser("adhoc"); s.set_defaults(fn=cmd_adhoc); s.add_argument("--days", type=int, help="only the last N days")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("get"); s.set_defaults(fn=cmd_get); s.add_argument("paths", nargs="+", metavar="PATH")
+    s.add_argument("--where", action="append", metavar="FIELD=VALUE", help="with *: only the entries whose field has this value")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("ci"); s.set_defaults(fn=cmd_ci); s.add_argument("action", choices=["check", "record", "status"])
     s.add_argument("milestone"); s.add_argument("--sha"); s.add_argument("--status"); s.add_argument("--url")
     s = sub.add_parser("debt"); s.set_defaults(fn=cmd_debt); s.add_argument("action", choices=["status", "decide"])
