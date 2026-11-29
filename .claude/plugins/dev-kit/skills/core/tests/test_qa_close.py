@@ -83,5 +83,20 @@ class TestQaClose(Base):
         self.assertEqual(sum(1 for t in st["tasks"].values() if t.get("type") == "fix"), 2)
 
 
+    def test_challenges_start_per_auditor_before_the_round_closes(self) -> None:
+        self.round_one()
+        out = json.loads(self.run_state("qa-challenges", "M1", "--auditor", "code-reviewer", "--json").stdout)
+        self.assertEqual([o["finding"] for o in out["owed"]], ["code-reviewer:F-001"])
+        self.assertEqual(json.loads(self.run_state("qa-challenges", "M1", "--auditor", "security-auditor", "--json").stdout)["owed"], [])
+        ch = self.qa / "challenges" / "code-reviewer-F-001.json"
+        ch.parent.mkdir(parents=True)
+        ch.write_text(json.dumps({"finding": "code-reviewer:F-001", "verdict": "agree", "challenger": "test-auditor",
+                                  "model": "sonnet", "evidence": "ran validate('') and it returned true"}), encoding="utf-8")
+        self.run_state("challenge", "record", "M1", "--from", str(ch))
+        self.assertEqual(json.loads(self.run_state("qa-challenges", "M1", "--auditor", "code-reviewer", "--json").stdout)["owed"], [])
+        out = self.close(expect=1)                                                      # nothing owed: the round closes
+        self.assertNotIn("challenge", out)
+        self.assertEqual(len(out["fix_tasks"]["created"]), 2)
+
 if __name__ == "__main__":
     unittest.main()

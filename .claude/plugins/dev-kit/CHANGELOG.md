@@ -2,6 +2,17 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.31.0 — 2026-11-29
+
+The other two speed proposals Eduardo approved. The full suite stopped the implementers while it ran, and the challengers of a QA round started only after the slowest auditor had returned.
+
+### Changed
+- **The pool keeps working during the full suite.** While the suite job runs, implementers keep building in their worktrees and free slots are refilled. Only landing waits: `dev_state.py land` holds (exit 9) while a job whose name has `suite` is running, so the code never changes under the suite.
+- **Nothing lands on red.** A red full run is now recorded too (`tests record --failed <n>`), and `land` then holds every task except the `verify:` fix task of what broke it. The reports that waited land once a green run is recorded.
+- **Challenges start per auditor.** When an auditor delivers, `dev_state.py qa-challenges <M> --auditor <agent>` lists the challenges it owes, so its challengers start while the slower auditors still work. These are its new critical and high findings that are not legacy, not still open from the previous round and not challenged yet, each with its challenger and output file.
+  - A challenge names the raw finding `<auditor>:F-nnn`. `challenge record` accepts that name, and the consolidated finding matches it by auditor and original id.
+  - `qa-close` exit 4 lists only what is still owed.
+
 ## 3.30.0 — 2026-11-29
 
 Eduardo approved two of the proposals to finish a milestone sooner with the same quality. Until now `implement --parallel` waited for the whole batch before it started the next one, so one slow task held the free slots. It also picked tasks in plan order, so the chain that decides when the milestone ends could wait behind side work.

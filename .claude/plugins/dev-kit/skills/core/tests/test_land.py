@@ -62,6 +62,15 @@ class TestLand(Base):
         self.assertIn("changelog.d/T-001.md", out)
 
 
+    def test_holds_while_the_suite_is_red_or_running(self) -> None:
+        self.arch()
+        self.delegate()
+        self.ds("tests", "record", "--kind", "all", "--passed", "3", "--failed", "2", "--command", "pytest")
+        self.assertIn("is red with 2 failing", self.ds("land", "T-001", expect=9).stdout)
+        self.ds("tests", "record", "--kind", "all", "--passed", "5", "--failed", "0", "--command", "pytest")
+        self.git("add", "-A", "--", ".dev")
+        self.assertIn("T-001: done", self.ds("land", "T-001", "--summary", "step one").stdout)
+
 class TestWorktreeDeps(Base):
     def test_links_installed_dependencies_when_ignored(self) -> None:
         (self.root / "node_modules").mkdir()

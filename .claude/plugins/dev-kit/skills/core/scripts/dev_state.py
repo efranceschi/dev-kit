@@ -65,6 +65,7 @@ Subcommands
   qa-baseline M the round's shared baseline: suite (recorded run), lint, type-check, exit_check runs, data smoke
   adhoc         the improvised scripts the hook recorded (kinds and tool names only), ranked, with their replacement
   get PATH…     one value of `status --json` by dotted path (milestones.M2.exit_check), never a piped script
+  qa-challenges M --auditor A  the challenges a delivered auditor owes (start them before the round closes)
   qa-close M --round N  close a QA round with no model: check, score, consolidate, cleanup, facts, ledger, legacy
                 issues, challenges owed, fix tasks (and the mediums a minimum needs), report tables (qa §3-§4)
   fix-tasks     one fix task per blocking finding of a findings file (--from --milestone; idempotent)
@@ -2506,6 +2507,20 @@ def _family(model: object) -> str:
 
 
 def finding_of(store: Store, m: str, fid: str) -> dict:
+    if ":" in fid:  # `<auditor>:F-nnn`: a finding of one delivered raw file, challenged before the round closes
+        agent, _, rid = fid.partition(":")
+        p = store.dev / "qa" / m / "raw" / f"{agent}.json"
+        try:
+            data, _ = score_mod.read_result(p)
+            data, _, errors = score_mod.normalize(data, p)
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            fail(f"cannot read {p}: {e}")
+        if errors or not isinstance(data, dict):
+            fail(f"{p} is not a valid auditor result yet: {'; '.join(errors)[:300]}")
+        f = next((x for x in data.get("findings") or [] if isinstance(x, dict) and str(x.get("id")) == rid), None)
+        if f is None:
+            fail(f"{rid} is not in {p}")
+        return {**f, "id": fid, "original_id": rid, "auditor": agent, "dimension": score_mod.AUDITOR_DIMENSION.get(agent)}
     path = store.dev / "qa" / m / "findings.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -2556,6 +2571,62 @@ def cmd_challenger(store: Store, a: argparse.Namespace) -> None:
     else:
         print(f"{a.finding} ({f.get('severity')} {f.get('dimension')}, by {f.get('auditor')}): challenge with {ch['agent']} on "
               f"{ch['model']} / {ch['effort']} ({ch['why']}) · Output file: {out['output']}")
+
+
+def cmd_qa_challenges(store: Store, a: argparse.Namespace) -> None:
+    """The challenges one delivered auditor owes, so its challengers start while the other auditors still work
+    (qa §2): its new blocking findings that are not legacy, not a finding still open from the previous round and not
+    challenged yet, each with its challenger (`challenger`'s rule) and output file. The challenge names the finding
+    `<auditor>:F-nnn`; `challenge record` takes that name and qa-close matches it to the consolidated id."""
+    store.load()
+    m, ag = a.milestone, a.auditor
+    if m not in store.milestones():
+        fail(f"unknown milestone {m}")
+    qa = store.dev / "qa" / m
+    p = qa / "raw" / f"{ag}.json"
+    try:
+        data, _ = score_mod.read_result(p)
+        data, _, errors = score_mod.normalize(data, p)
+    except (OSError, ValueError, json.JSONDecodeError) as e:
+        fail(f"cannot read {p}: {e}")
+    if errors or not isinstance(data, dict):
+        print(f"{ag}: no valid result yet ({'; '.join(errors)[:200]}); qa-close reports it")
+        sys.exit(2)
+    block_on = set(quality_cfg(store).get("block_on", ["critical", "high"]))
+    try:
+        done_c = json.loads(challenges_path(store, m).read_text(encoding="utf-8")) if challenges_path(store, m).exists() else {}
+    except (OSError, json.JSONDecodeError):
+        done_c = {}
+    seen = {(c.get("auditor"), str(c.get("original_id"))) for c in done_c.values() if isinstance(c, dict)}
+    seen_keys = {score_mod.dedupe_key(c) for c in done_c.values() if isinstance(c, dict)}
+    prev = []
+    n = a.round or int(store.milestones()[m].get("qa_runs") or 0) + 1
+    pf = qa / f"findings-round-{n - 1}.json"
+    if n > 1 and pf.exists():
+        with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+            prev = [score_mod.dedupe_key(x) for x in score_mod.load_previous(pf)]
+    owed = []
+    for f in data.get("findings") or []:
+        if not isinstance(f, dict) or f.get("legacy") or f.get("out_of_scope") or str(f.get("severity")) not in block_on:
+            continue
+        key = {**f, "dimension": score_mod.AUDITOR_DIMENSION.get(ag)}
+        if (ag, str(f.get("id"))) in seen or score_mod.dedupe_key(key) in seen_keys or score_mod.dedupe_key(key) in prev:
+            continue
+        ref = f"{ag}:{f.get('id')}"
+        full = finding_of(store, m, ref)
+        owed.append({"finding": ref, "severity": f.get("severity"), "title": f.get("title"), "file": f.get("file"),
+                     "line": f.get("line"), "challenger": pick_challenger(store, m, full),
+                     "output": f".dev/qa/{m}/challenges/{ag}-{f.get('id')}.json"})
+    if a.json:
+        print(json.dumps({"auditor": ag, "owed": owed}, indent=2, ensure_ascii=False))
+        return
+    if not owed:
+        print(f"{ag}: no challenge owed")
+        return
+    for o in owed:
+        ch = o["challenger"]
+        print(f"{o['finding']} ({o['severity']}) {o['title']}: challenge with {ch['agent']} on {ch['model']} / {ch['effort']} "
+              f"({ch['why']}) · Output file: {o['output']} · its `finding` is {o['finding']}")
 
 
 def files_fp(store: Store, files: list[str]) -> str:
@@ -4536,7 +4607,7 @@ def cmd_qa_close(store: Store, a: argparse.Namespace) -> None:
     except (OSError, json.JSONDecodeError):
         challenged = set()
     owed = [f["id"] for f in cons.get("findings") or [] if f.get("severity") in block_on and not f.get("previous")
-            and f["id"] not in challenged and f["id"] != "F-000" and not a.no_challenges]
+            and f["id"] not in challenged and not f.get("challenged") and f["id"] != "F-000" and not a.no_challenges]
     if owed:
         summary["challenge"] = owed
         done(4)
@@ -4617,17 +4688,50 @@ def arch_check_commands(store: Store) -> list[tuple[str, str]]:
     return [(k, found[k]) for k in ("lint", "typecheck") if k in found]
 
 
+def suite_hold(store: Store, t: dict) -> str | None:
+    """Why a task may not land now: a full-suite job runs on the checkout (landing would change the code under it),
+    or the newest full run on this branch is red (nothing lands on red but the fix of what broke it)."""
+    busy = [str(j["name"]) for j in jobs_all(store) if j.get("state") == "running" and "suite" in str(j.get("name") or "")]
+    if busy:
+        return f"the full suite is running (job {', '.join(busy)}): land after `job wait` ends"
+    if str(t.get("source") or "").startswith("verify:"):
+        return None
+    head = _git(store, "rev-parse", "HEAD")
+    path = test_runs_path(store)
+    if not head or not path.exists():
+        return None
+    for ln in reversed(path.read_text(encoding="utf-8").splitlines()):
+        try:
+            r = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if r.get("kind") != "all" or r.get("dirty") or not r.get("sha"):
+            continue
+        if r["sha"] != head and _git(store, "merge-base", "--is-ancestor", r["sha"], head) is None:
+            continue
+        if int(r.get("failed") or 0) > 0:
+            return (f"the last full run ({str(r['sha'])[:7]}) is red with {r['failed']} failing: land the `verify:` fix task "
+                    "first, then record a green run")
+        return None
+    return None
+
+
 def cmd_land(store: Store, a: argparse.Namespace) -> None:
     """Integrate one implementer's task with no model work (implement steps 3, 3a and 6): slot close, slot apply
     (fence check, staged on the main checkout or the task's pipeline worktree), refuse edits to CHANGELOG.md and
     README.md, run lint and type-check from architecture.md §8 and the affected tests given with --test, record the
     report's facts, commit with autonomy.commit_style, `done` with the SHA, and remove the worktree. Run it again after
     fixing what stopped it: every step it already did is skipped. Exit 1 apply refused, 3 a check failed, 6 a shared
-    file edited, 7 a check timed out (run it as a job), 8 the commit was refused (a hook)."""
+    file edited, 7 a check timed out (run it as a job), 8 the commit was refused (a hook), 9 held: the full suite is
+    running on the checkout or the last full run is red (implement 6b; a `verify:` fix task lands on red)."""
     store.load()
     t = store.task(a.task)
     if t.get("status") == "done":
         fail(f"{a.task} is already done")
+    hold = suite_hold(store, t)
+    if hold:
+        print(f"land {a.task}: held, {hold}; the report waits, the other implementers keep working")
+        sys.exit(9)
     slots = {}
     sd = store.dev / "run" / "slots"
     for f in sorted(sd.glob("*.json")) if sd.exists() else []:
@@ -10334,6 +10438,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("action", choices=["add", "rm", "show", "list", "suggest", "dismiss"]); s.add_argument("agent", nargs="?")
     s.add_argument("rest", nargs="*"); s.add_argument("--json", action="store_true")
     s = sub.add_parser("challenger"); s.set_defaults(fn=cmd_challenger); s.add_argument("milestone"); s.add_argument("finding")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("qa-challenges"); s.set_defaults(fn=cmd_qa_challenges); s.add_argument("milestone")
+    s.add_argument("--auditor", required=True, help="the auditor whose result just arrived"); s.add_argument("--round", type=int)
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("challenge"); s.set_defaults(fn=cmd_challenge); s.add_argument("action", choices=["record"])
     s.add_argument("milestone"); s.add_argument("--from", dest="from_file", required=True)
