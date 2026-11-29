@@ -965,7 +965,13 @@
     "none": "none",
     "fix task {t}": "fix task {t}",
     "deferred": "deferred",
-    "verify": "verify"
+    "verify": "verify",
+    "{v} queued and no open milestone takes them: open a maintenance milestone.": "{v} queued and no open milestone takes them: open a maintenance milestone.",
+    "Open it in Claude Code with ": "Open it in Claude Code with ",
+    "every milestone released": "every milestone released",
+    "{v} for you": "{v} for you",
+    "{v} deferred": "{v} deferred",
+    " · {v} in QA": " · {v} in QA"
   },
   "plurals": {
     "agent": {
@@ -1063,6 +1069,10 @@
     "step": {
       "one": "{n} step",
       "other": "{n} steps"
+    },
+    "finding": {
+      "one": "{n} finding",
+      "other": "{n} findings"
     }
   }
 }

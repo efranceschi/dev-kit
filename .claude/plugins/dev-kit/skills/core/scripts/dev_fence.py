@@ -300,8 +300,10 @@ def decide(payload: dict, root: Path) -> dict | None:
                 return deny(dev, f"dev-kit fence: `{code.replace('_', ' ')}` is not allowed for kit agents (conventions.md §17); "
                                  "commit normally and let the orchestrator integrate.", code, agent, slot.get("task"), tool)
         if wt and not inside(payload.get("cwd") or str(root), wt) and not bash_ok_outside(cmd, wt):
-            return deny(dev, f"dev-kit fence: you work in the worktree {wt}, not in {payload.get('cwd') or root}. Run `cd {wt}` "
-                             "first (one command), then your command (conventions.md §17).", "outside_worktree", agent,
+            return deny(dev, f"dev-kit fence: this command would run in {payload.get('cwd') or root}, not in your worktree {wt}. "
+                             "The shell's directory is not kept between Bash calls of an agent, so a `cd` alone does not help: "
+                             f"put the worktree in the same call, `cd {wt} && <command>`, or name it in the command "
+                             f"(`git -C {wt} …`, a path under {wt}) (conventions.md §17).", "outside_cwd", agent,
                         slot.get("task"), tool)
         return None
     if tool not in EDIT_TOOLS or not slot:

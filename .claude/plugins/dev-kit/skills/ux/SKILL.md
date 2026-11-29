@@ -9,7 +9,7 @@ allowed-tools: Read, Write, Edit, Bash, Grep, Glob, AskUserQuestion, Skill
 
 Kit root (`<KIT>` in shared files and agents): `${CLAUDE_SKILL_DIR}/../core`. Include `Kit root: ${CLAUDE_SKILL_DIR}/../core` in the prompt of every agent you spawn. Work from the project root (`${CLAUDE_PROJECT_DIR}`) and do not `cd` away from it.
 
-Session log: record `skill_start` / `skill_end` (with `status` and a brief `feedback` on the dev-kit itself; the script measures the duration and the plugin hooks log every agent) and pause events as `${CLAUDE_SKILL_DIR}/../core/shared/conventions.md` §13 says (allowed keys: `${CLAUDE_SKILL_DIR}/../core/shared/telemetry-schema.json`), with `python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "${CLAUDE_PROJECT_DIR}" event <type> --set key=value`. Never put project text into an event.
+Session log: record `skill_start` / `skill_end` (with `status` and a brief feedback on the dev-kit itself, e.g. `--set status=ok --improve "plan: <what to change>"` (`--worked`/`--failed`/`--improve area:text`, conventions §13); the script measures the duration and the plugin hooks log every agent) and pause events as `${CLAUDE_SKILL_DIR}/../core/shared/conventions.md` §13 says (allowed keys: `${CLAUDE_SKILL_DIR}/../core/shared/telemetry-schema.json`), with `python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "${CLAUDE_PROJECT_DIR}" event <type> --set key=value`. Never put project text into an event.
 
 Input: $ARGUMENTS
 State: !`python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "${CLAUDE_PROJECT_DIR}" status --short --quiet-if-missing`
@@ -18,7 +18,7 @@ State: !`python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "$
 `.dev/prd.md` exists. If the brief says the product has no UI (API/CLI only), write a short `ux-flows.md` covering CLI/API ergonomics (command/endpoint naming, error messages, help output) instead of screens, then move on.
 
 ## Procedure
-1. Read `${CLAUDE_SKILL_DIR}/../core/shared/conventions.md`, `${CLAUDE_SKILL_DIR}/../core/shared/checklists/nielsen-10.md`, the brief (blocks 2, 3, 7), the PRD stories/ACs, and the template `${CLAUDE_SKILL_DIR}/../core/shared/templates/ux-flows.md`.
+1. Read the conventions it needs, not the whole file: `python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "${CLAUDE_PROJECT_DIR}" conventions 1 2 8`, `${CLAUDE_SKILL_DIR}/../core/shared/checklists/nielsen-10.md`, the brief (blocks 2, 3, 7), the PRD stories/ACs, and the template `${CLAUDE_SKILL_DIR}/../core/shared/templates/ux-flows.md`.
 2. Derive principles for this product from the brief (device context, user technical level, tone).
 3. Build the information architecture and navigation model; then one journey per persona × top task, each mapped to story and AC ids, with a Mermaid flow and a step table including error/edge paths.
 4. Produce the screen inventory with stable ids `S-01…` (existing projects: column `tag` = `existing | new | changed`); for every screen specify all states and the recovery action for errors; specify forms (fields, validation timing, messages pattern, autosave/undo).

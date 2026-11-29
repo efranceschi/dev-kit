@@ -683,6 +683,10 @@
         {
           "arg": "--close I-003 wontfix | duplicate I-001",
           "meaning": "close (as duplicate of another issue)"
+        },
+        {
+          "arg": "--maintenance",
+          "meaning": "open a maintenance milestone for queued issues once every milestone is closed"
         }
       ],
       "examples": [

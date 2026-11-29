@@ -287,11 +287,14 @@ def attribute(usage: list[dict], events: list[dict]) -> list[dict]:
     # the hooks log which skill each subagent ran under (agent_spawn with agent_id, conventions.md §13): exact,
     # so it wins over the time window; the window stays for agents logged before 3.0 or without hooks
     by_agent: dict[str, str] = {}
+    review_scope = None  # the document the open review is about: a plan reviewer's own scope can be a milestone it read
     for e in events:
+        if e["event"] == "skill_start" and e.get("skill") == "review":
+            review_scope = tel.scope_stage(e.get("scope"))
         if e["event"] == "agent_spawn" and e.get("agent_id") and e.get("skill"):
             st = tel.SKILL_STAGE.get(str(e["skill"]))
             if e["skill"] == "review":
-                st = tel.scope_stage(e.get("scope")) or "plan"
+                st = review_scope or tel.scope_stage(e.get("scope")) or "plan"
             if st:
                 by_agent[str(e["agent_id"])] = st
     out = []
@@ -644,6 +647,10 @@ def render(rep: dict) -> str:
         lines.append(f"  ! {w}")
     if not t["usd_complete"]:
         lines.append("  * n/d: part of the tokens have no price")
+    pt = rep.get("project_total")
+    if pt and pt["requests"] > t["requests"]:
+        lines.append(f"Project total so far (every session, --all): US$ {pt['usd']:.2f}{'' if pt['usd_complete'] else '*'}"
+                     f" · {pt['requests']} requests")
     return "\n".join(lines)
 
 
@@ -717,6 +724,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if a.cmd == "report":
         rep = build_report(dev, a.by, mode, a.since)
+        if mode == "session":  # the session alone hides what the project cost so far (3.32.0)
+            whole = build_report(dev, "stage", "all", None)["total"]
+            rep["project_total"] = {"usd": whole["usd"], "requests": whole["requests"], "usd_complete": whole["usd_complete"]}
         print(json.dumps(rep, indent=2) if a.json else render(rep))
         stages = {}
         if a.by == "stage":

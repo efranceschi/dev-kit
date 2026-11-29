@@ -965,7 +965,13 @@
     "none": "nenhum",
     "fix task {t}": "tarefa {t}",
     "deferred": "adiado",
-    "verify": "verify"
+    "verify": "verify",
+    "{v} queued and no open milestone takes them: open a maintenance milestone.": "{v} na fila e nenhum milestone aberto para recebê-las: abra um milestone de manutenção.",
+    "Open it in Claude Code with ": "Abra no Claude Code com ",
+    "every milestone released": "todos os milestones lançados",
+    "{v} for you": "{v} para você",
+    "{v} deferred": "{v} adiados",
+    " · {v} in QA": " · {v} no QA"
   },
   "plurals": {
     "agent": {
@@ -1063,6 +1069,10 @@
     "step": {
       "one": "{n} passo",
       "other": "{n} passos"
+    },
+    "finding": {
+      "one": "{n} achado",
+      "other": "{n} achados"
     }
   }
 }

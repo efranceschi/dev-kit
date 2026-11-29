@@ -105,15 +105,29 @@ def check_note(note: object, deny: set[str]) -> str:
         raise ValueError("feedback note longer than 140 characters")
     for rx, what in ((URL_RE, "a URL"), (EMAIL_RE, "an e-mail"), (PATH_RE, "a file path"),
                      (NUM_RE, "a long number"), (HEX_RE, "a hex string")):
-        if rx.search(note):
-            raise ValueError(f"feedback note contains {what}; describe the dev-kit, not the project")
+        hit_m = rx.search(note)
+        if hit_m:
+            raise ValueError(f"feedback note contains {what} ({hit_m.group(0)!r}); describe the dev-kit, not the project"
+                             + (" (write 'backlog or issue', not 'backlog/issue')" if what == "a file path" else ""))
     hit = set(re.findall(r"[a-z0-9]{3,}", note.lower())) & deny
     if hit:
         raise ValueError("feedback note mentions the project (" + ", ".join(sorted(hit)) + "); describe the dev-kit only")
     return note
 
 
+def feedback_from_text(text: str, area: str = "other") -> dict:
+    """A plain-text feedback (`--set feedback="…"`) as one improve item, its area taken from an `area:` prefix when it
+    names one (3.32.0: the object form is no longer the only one accepted)."""
+    t = str(text or "").strip()
+    head, _, rest = t.partition(":")
+    if rest.strip() and head.strip().lower() in FEEDBACK_AREAS:
+        area, t = head.strip().lower(), rest.strip()
+    return {"improve": [{"area": area if area in FEEDBACK_AREAS else "other", "note": t}]} if t else {}
+
+
 def check_feedback(fb: object, deny: set[str]) -> dict:
+    if isinstance(fb, str):
+        fb = feedback_from_text(fb)
     if not isinstance(fb, dict) or set(fb) - set(FEEDBACK_LISTS):
         raise ValueError("feedback must be an object with worked / failed / improve lists")
     out: dict[str, list] = {}
@@ -123,8 +137,10 @@ def check_feedback(fb: object, deny: set[str]) -> dict:
             raise ValueError(f"feedback.{k} must be a list of at most 3 items")
         clean = []
         for it in items:
-            if not isinstance(it, dict) or it.get("area") not in FEEDBACK_AREAS:
-                raise ValueError(f"feedback.{k} item needs an area in: {', '.join(sorted(FEEDBACK_AREAS))}")
+            if not isinstance(it, dict):
+                raise ValueError(f"feedback.{k} items are {{area, note}} objects")
+            if it.get("area") not in FEEDBACK_AREAS:  # an unknown area is kept as "other", never a refusal (3.32.0)
+                it = {**it, "area": "other"}
             clean.append({"area": it["area"], "note": check_note(it.get("note"), deny)})
         if clean:
             out[k] = clean
@@ -604,10 +620,12 @@ def stage_report(events: list[dict], state: dict, cycles: list[dict] | None = No
 
 
 def fence_denials(events: list[dict]) -> dict[str, int]:
-    """Edits the file fence denied, per task (a sign of `files:` planned too narrow, conventions.md §17)."""
+    """Edits the file fence denied, per task (a sign of `files:` planned too narrow, conventions.md §17). Commands run
+    outside the worktree and forbidden git commands are not about `files:` and are left out (3.32.0)."""
     out: dict[str, int] = {}
     for e in events:
-        if e["event"] == "fence_deny":
+        if e["event"] == "fence_deny" and (e.get("reason") == "outside_files"
+                                           or (e.get("reason") == "outside_worktree" and e.get("tool") != "bash")):
             k = str(e.get("scope") or "-")
             out[k] = out.get(k, 0) + 1
     return out

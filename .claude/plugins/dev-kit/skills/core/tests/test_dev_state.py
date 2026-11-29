@@ -1184,7 +1184,7 @@ class TestTelemetry(Base):
 
     def test_feedback_rules(self) -> None:
         self.run_state("feedback", "--worked", "scoring:delta mode closed old findings", "--improve", "prompts:checklist lacks 404 pages")
-        self.run_state("feedback", "--worked", "nonsense:x", expect=1)                         # area not in enum
+        self.run_state("feedback", "--worked", "nonsense:x")                                   # unknown area: kept as "other" (3.32.0)
         self.run_state("feedback", "--failed", "isolation:clash in src/app.py", expect=1)      # path
         self.run_state("feedback", "--failed", "deploy:see https://x.io/log", expect=1)        # URL
         self.run_state("feedback", "--failed", "other:mail me at a@b.co", expect=1)            # e-mail

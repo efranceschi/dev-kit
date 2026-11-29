@@ -65,7 +65,7 @@ If you want each milestone in production as soon as it passes its gate, turn on 
   <img src=".claude/plugins/dev-kit/docs/images/board-stable.png" alt="The board's Stable lane: the flow (stable, production health, issue, expedite or standard or change), then the project totals, production, the health check, release flags, release checks and releases" width="900">
 </p>
 
-From there the product keeps living: `/dev-kit:issue "what happens"` sends a bug or improvement straight to construction (a new task in a milestone), while a scope change reopens conception and planning, only for what changed, and the milestone being built keeps going. The phase you see (`conception · prd`, `construction · M3`, `stable`) is worked out from `.dev/`, so it always matches the work.
+From there the product keeps living: `/dev-kit:issue "what happens"` sends a bug or improvement straight to construction (a new task in a milestone; once every milestone is closed, `/dev-kit:issue --maintenance` opens a maintenance milestone for the queue, with your yes), while a scope change reopens conception and planning, only for what changed, and the milestone being built keeps going. The phase you see (`conception · prd`, `construction · M3`, `stable`) is worked out from `.dev/`, so it always matches the work.
 
 ## Day-to-day commands
 

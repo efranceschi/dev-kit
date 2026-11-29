@@ -39,7 +39,7 @@ Screens behind a login are reached with the **QA access** in `.dev/architecture.
 ## Commands
 Permission guards often allow simple read-only commands and stop compound ones. Prefer:
 - the Read, Grep and Glob tools over `cat`, `grep -r`, `find` and `ls` chains;
-- one command per Bash call, run from the project root (your worktree when you have one; or `git -C <dir>`, `--root <dir>`, `npm --prefix <dir>`) instead of `cd <dir> && …`;
+- one command per Bash call, run from the project root (or `git -C <dir>`, `--root <dir>`, `npm --prefix <dir>`) instead of `cd <dir> && …`; with a worktree the one exception: the shell's directory is not kept between your Bash calls, so a command that must run there carries it in the same call (`cd <worktree> && <command>`), since a `cd` alone is lost at the next call;
 - no heredocs or inline multi-line scripts: put a script in your scratch folder with the Write tool (when you have it) and run it, or pass arguments to an existing command;
 - no `| head`, `2>&1 | tail` decorations when the tool output is already short; use the command's own limit flags.
 

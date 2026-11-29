@@ -25,10 +25,10 @@ How the plugin is built, tested and documented. Users do not need this page.
                                  conventions §3): every script and the board use it, the lint refuses id patterns elsewhere
     scripts/dev_state.py         state: init, sync-plan, ids, next, start, done, block, unblock, drop, add-task, add-question,
                                  qa-plan, audit-brief, qa-baseline, hard-floor run (a QA round prepared with no model),
-                                 qa-challenges (challenges as each auditor delivers), qa-close (a QA round's bookkeeping in one command), get (one field of status --json), adhoc, land (integrate a delegated task), selfcheck, fix-tasks, conventions (print sections), freeze, affected, hard-floor, ci, debt, gate, review, checkpoint, artifact, stale, xref, tests, ledger, brief, tier, set-risk, risk-profile,
+                                 qa-challenges (challenges as each auditor delivers), qa-close (a QA round's bookkeeping in one command; scope `release` for the release audit), drive (autopilot's next move), release-check, arch-verify, get (one field of status --json), adhoc, land (integrate a delegated task), selfcheck, fix-tasks, conventions (print sections, --index), freeze, affected, hard-floor, ci, debt, gate, review, checkpoint, artifact, stale, xref, tests, ledger, brief, tier, set-risk, risk-profile,
                                  risk-report, lock, qa-watch, job (long commands under a supervisor), strings, contrast, set, status, issues (add-issue, issue, pull-issues, cooldown, backlog),
                                  preview, deploy, cleanup, event, feedback, telemetry, tip, tips, notify,
-                                 plan edits (move-task, new-milestone, reorder, plan-apply --ops), answer-question, release-record;
+                                 plan edits (move-task, new-milestone, reorder, plan-apply --ops, maintenance), answer-question, release-record;
                                  lifecycle() derives the project phase (conventions §19) for status, next command,
                                  status line, banner and board: never stored except as a cache in state.json
     scripts/dev_perms.py         the permissions an unattended run needs: the kit's safe set for audits (read-only inspection,

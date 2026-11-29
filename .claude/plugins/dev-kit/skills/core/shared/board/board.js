@@ -1729,6 +1729,11 @@
   }
   /** Needs you › the issue queue (conventions §15): above the limit, or an issue waiting too long; planned in Claude Code. */
   function queueNeedRow(x) {
+    if (x.kind === "maintenance_ready") {
+      return h("li", {}, h("span", { class: "id", text: x.milestone || "!" }),
+        h("span", { text: tr("{v} queued and no open milestone takes them: open a maintenance milestone.", { v: plural(x.count, "issue") }) }),
+        h("span", { class: "sub" }, tr("Open it in Claude Code with "), cmd("/dev-kit:issue --maintenance")));
+    }
     if (x.kind === "queue_over_limit") {
       return h("li", {}, h("span", { class: "id", text: "!" }),
         h("span", { text: tr("Queue above the limit: {v} waiting (limit {limit}).", { v: plural(x.count, "issue"), limit: x.limit }) }),
@@ -1818,7 +1823,8 @@
       note: ts.length ? plural(ts.length, "task") : tr("Run"), cmd: ts.length ? null : "/dev-kit:plan", tasks: [] });
     st.push({ key: "build", name: tr("Build"), tasks: build,
       state: !ts.length ? "upcoming" : buildOpen.length ? "current" : "done",
-      note: build.length ? tr("{v}/{build_n} done", { v: build.length - buildOpen.length, build_n: build.length }) : tr("No tasks") });
+      note: (build.length ? tr("{v}/{build_n} done", { v: build.length - buildOpen.length, build_n: build.length }) : tr("No tasks"))
+        + (ts.length > build.length ? tr(" · {v} in QA", { v: plural(ts.length - build.length, "fix", "fixes") }) : "") });
     // QA and its fixes are one loop: audit → fix → audit again, until the gate passes
     const qaCmd = `/dev-kit:qa ${m.id}`;
     let qaNote, qaCmdShown = null, qaStateName;
@@ -1965,9 +1971,7 @@
         here.decide ? h("button", { type: "button", class: "stage-blocked", text: tr("Needs your decision"), onclick: goNeeds }) : null,
         blocked.length ? h("button", { type: "button", class: "stage-blocked", text: tr("⛔ {blocked_n} blocked", { blocked_n: blocked.length }), onclick: goNeeds }) : null,
         chips.length ? h("span", { class: "stage-run" }, chips) : null, nextBtn];
-    } else if (st.at(-1).state === "done") {
-      detail = [h("span", { class: "fd-word st-done", text: tr("Closed") }), h("span", { class: "sub", text: st.at(-1).note || "" })];
-    }
+    }  // a closed milestone: its last node already says "Closed" and when, so no detail row repeats it
     // anything running outside this milestone's stages stays visible
     const outTasks = Object.entries(data.tasks).filter(([id, t]) => t.status === "in_progress" && !shown.has(id) && t.milestone !== m.id);
     const taskIds = new Set(Object.keys(data.tasks));
@@ -2519,8 +2523,12 @@
     const open = data.milestones.filter((m) => !isClosed(m)).length;
     const qneeds = (b.needs || []).filter((x) => !["checkpoint", "debt_over_cap", "lesson", "prod_health", "long_job"].includes(x.kind)).length;
     const hneeds = (b.needs || []).filter((x) => x.kind === "prod_health").length;
+    const waiting = (b.needs || []).length;
+    const debt = Number((b.debt || {}).total || 0);
     return placeNeeds("stable", markHere([
-      { key: "stable", label: tr("Stable"), kind: "ship", sub: data.phase === "stable" ? tr("nothing open") : tr("Open milestones: {n}", { n: open }), state: data.phase === "stable" ? "done" : "todo",
+      { key: "stable", label: tr("Stable"), kind: "ship", sub: data.phase !== "stable" ? tr("Open milestones: {n}", { n: open })
+          : [tr("every milestone released"), waiting ? tr("{v} for you", { v: plural(waiting, "item") }) : null,
+            debt ? tr("{v} deferred", { v: plural(debt, "finding") }) : null].filter(Boolean).join(" · "), state: data.phase === "stable" ? "done" : "todo",
         about: tr("Nothing open and every milestone released; the next issue starts the cycle again") },
       { key: "health", label: tr("Production health"), sub: hc && hc.last ? [hc.last.ok ? tr("healthy") : tr("failing"), hc.streak > 1 ? tr("{n} in a row", { n: hc.streak }) : null].filter(Boolean).join(" · ") : tr("prod-check every interval"),
         state: !hc ? "skipped" : !hc.last ? "todo" : hc.last.ok ? "done" : "failed", need: hneeds, needText: tr("failing"), running: runsAt("prod").length > 0,

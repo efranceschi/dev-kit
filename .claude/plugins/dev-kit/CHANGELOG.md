@@ -2,6 +2,40 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.32.0 — 2026-11-29
+
+Eduardo had the whole lifecycle run on a throwaway hello-world project (idea to v0.1.0, then a bug reported after the release) and approved every proposal of the report (19, in four priorities). This version holds all of them: the bugs that broke the flow (P0), the release audit and the moves that need no model (P1), the checks of the record (P2) and the polish (P3).
+
+### Fixed
+- **A §8 cell with a reason is not a command.** `n/a (no type checker)` or `none — stdlib only` in `architecture.md` §8 was run as a shell command: the hard floor failed and a fix task was made only to rewrite the cell. `dev_qaprep.is_na_cell()` now treats a cell that starts with `n/a`, `none` or a dash, alone or followed by a reason, as no command, in the hard floor, `land`, the QA commands and the headless allowed tools.
+- **A repository with no commit.** `git init` followed by conception and planning left no commit, so the first task worktree failed ("cannot resolve the work branch main") on a repository whose branch was `master`. The work branch is now read with `git symbolic-ref`, which works before the first commit, and the first worktree makes the baseline commit itself: only `.dev/` (its run files stay ignored) and `docs/diagrams/`, on the branch checked out.
+- **The fence's advice about the working directory.** It told an agent to run `cd <worktree>` alone and then its command, but the shell's directory is not kept between an agent's Bash calls, so the next command was denied again. The denial (new code `outside_cwd`) and the implementer brief now say to carry the worktree in the same call (`cd <worktree> && <command>`, `git -C`); `resource-isolation.md` says the same.
+- **A false lesson in Needs you.** Commands denied for running outside the worktree were counted as "edits outside the task's files", which proposed a lesson about files and told `xref` that the task's `files:` were too narrow. Denials are now grouped by kind (files, commands outside the worktree, forbidden git commands), each with its own lesson, and only edits count as `fence_denied`.
+- **README and CHANGELOG planned in a task.** `land` refused them (exit 6) even when the plan listed them among the task's files, so `--allow-shared` had to be passed by hand. A shared file the task's `files:` lists is now its own work.
+- **`sync-plan` warned "tier must be one of …" for every routed task**: the route recorded at start (an object) was checked as a plan override. It is skipped now.
+
+### Added
+- **The maintenance cycle.** After the last milestone (a stable project, or a release already out), a `standard` or `intangible` issue had no milestone to enter: autopilot only listed it, a replan changed nothing, and the cool-down needs a next milestone. `dev_state.py maintenance [--dry-run]` now adds the next release `R<n>` "Maintenance" holding one milestone `M<n>` with the queued issues as tasks (a maintenance release may hold a single milestone), applied only with the user's yes: `/dev-kit:issue --maintenance`, the `issue` triage when nothing can take the issue, or autopilot's question at `construction · issues`. The waiting queue is a Needs you item (`maintenance_ready`, on the board and in `status`), and the next command is `/dev-kit:issue --maintenance`.
+- `new_milestone` in `plan-apply` takes an optional `release` (one this draft creates), and `new_release` an optional `maintenance`.
+
+- **The release audit has its own plan** (pending item E). `qa-plan release`, `audit-brief release` and `qa-close release` treat the next release as one scope: the base is the oldest milestone's base, the release auditors are chosen (`spec-tracer`, `security-auditor`, `ops-reviewer`, `deps-auditor`, `data-reviewer`, `performance-auditor`, `docs-reviewer`), and fix tasks go to the release's last milestone. A one-milestone release whose gate passed, with only docs changed since, keeps the gate's results instead of auditing the same code again (the hello-world release reused nothing from its gate and paid for 5 auditors).
+- **`dev_state.py drive --json`** (pending items C/D): the autopilot loop's next move with no model judgement, as `run` (skill and arguments), `ask` (a checkpoint, the release approval, the maintenance cycle, open questions) or `stop`. Autopilot reads it at the start of every turn.
+- **`dev_state.py release-check --json`**: the release checklist steps that need no model (gates, reviews, usability and docs, a clean tree, a green full run covering HEAD, fragments merged). Exit 0 ready, 1 with the list of what is missing.
+- **`dev_state.py arch-verify --json`**: checks `architecture.md` §8 as soon as the architecture is written: one command per cell, the program (and the `python3 -m` module) installed, scripts that exist or are planned. The architecture skill runs it in step 6.
+- **`conventions --index`** lists the sections, and the skills read only the sections they need (16 skills used to read the whole file).
+- `event` takes `--worked`, `--failed` and `--improve AREA:NOTE`, like `feedback`; a plain-text feedback is converted instead of crashing, and a `skill_end` without a status counts as ok and records a `telemetry_gap`.
+- `dev_debug.py check` finds what the model found by hand in the same data: `commit_before_start`, `done_without_implementer`, `skill_end_without_status` and `agent_without_scope`.
+
+### Changed
+- The interview writes the recommended autonomy values for what the user delegates (issue buffer 20%, cool-down on with 5 tasks, tips on), never the script's defaults (the hello-world run had the cool-down off). Choosing `unattended` presence now says first that the PRD and plan checkpoints still need the user, and that the rest waits in Needs you.
+- `done --commit` stores the full SHA, refuses a commit made before the task started (unless `--force`), and notes a task finished with no implementer recorded.
+- `selfcheck` accepts an AC named in a test name (`test_ac3_greets`, `test_AC_03`), and a file with no test or assertion no longer counts (a `# AC-n` comment pasted above unrelated code passed it).
+- The `issue` skill reproduces a reported bug when it can run the steps safely, and records whether it reproduced.
+- The `review` skill names `dev_score.py consolidate` for the findings files and says which raw folder each round uses.
+- Board: Stable says "every milestone released" with the items waiting for the user and the deferred findings, instead of "nothing open"; a milestone's Implement node shows its fixes in QA ("4/4 done · 1 fix in QA"); a closed milestone no longer shows "Closed" twice.
+- `status` shows the next command when no task is left, instead of only "all tasks done".
+- `dev_cost.py report`: a plan review's reviewer counts under the plan stage even when its own scope names a milestone (it was counted as QA), and the session report ends with the project's total so far.
+
 ## 3.31.1 — 2026-11-29
 
 Eduardo asked to check that the board works with the changes of 3.28 to 3.31. It was checked on a test project driven by the real commands: a rolling pool, a QA round planned by `qa-plan`, an auditor delivering while the others ran, its challenger started by `qa-challenges`, `hard-floor run` failing on a committed key, and `land` held on a red suite. Three problems showed up.

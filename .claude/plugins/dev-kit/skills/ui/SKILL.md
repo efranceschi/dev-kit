@@ -9,7 +9,7 @@ allowed-tools: Read, Write, Edit, Bash, Grep, Glob, AskUserQuestion, WebFetch, S
 
 Kit root (`<KIT>` in shared files and agents): `${CLAUDE_SKILL_DIR}/../core`. Include `Kit root: ${CLAUDE_SKILL_DIR}/../core` in the prompt of every agent you spawn. Work from the project root (`${CLAUDE_PROJECT_DIR}`) and do not `cd` away from it.
 
-Session log: record `skill_start` / `skill_end` (with `status` and a brief `feedback` on the dev-kit itself; the script measures the duration and the plugin hooks log every agent) and pause events as `${CLAUDE_SKILL_DIR}/../core/shared/conventions.md` §13 says (allowed keys: `${CLAUDE_SKILL_DIR}/../core/shared/telemetry-schema.json`), with `python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "${CLAUDE_PROJECT_DIR}" event <type> --set key=value`. Never put project text into an event.
+Session log: record `skill_start` / `skill_end` (with `status` and a brief feedback on the dev-kit itself, e.g. `--set status=ok --improve "plan: <what to change>"` (`--worked`/`--failed`/`--improve area:text`, conventions §13); the script measures the duration and the plugin hooks log every agent) and pause events as `${CLAUDE_SKILL_DIR}/../core/shared/conventions.md` §13 says (allowed keys: `${CLAUDE_SKILL_DIR}/../core/shared/telemetry-schema.json`), with `python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "${CLAUDE_PROJECT_DIR}" event <type> --set key=value`. Never put project text into an event.
 
 Input: $ARGUMENTS
 State: !`python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "${CLAUDE_PROJECT_DIR}" status --short --quiet-if-missing`
@@ -18,7 +18,7 @@ State: !`python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "$
 `.dev/design/ux-flows.md` exists (run `ux` otherwise). Skip entirely for products without a UI (review `design` recorded `n/a`, `conventions.md` §19).
 
 ## Procedure
-1. Read `${CLAUDE_SKILL_DIR}/../core/shared/conventions.md`, `${CLAUDE_SKILL_DIR}/../core/shared/checklists/wcag-2.2-aa.md`, the brief block 7 (references, brand assets, component library, dark mode, a11y level), `.dev/architecture.md` (frontend stack), `.dev/design/ux-flows.md`, and the template `${CLAUDE_SKILL_DIR}/../core/shared/templates/ui-spec.md`.
+1. Read the conventions it needs, not the whole file: `python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "${CLAUDE_PROJECT_DIR}" conventions 1 2 8`, `${CLAUDE_SKILL_DIR}/../core/shared/checklists/wcag-2.2-aa.md`, the brief block 7 (references, brand assets, component library, dark mode, a11y level), `.dev/architecture.md` (frontend stack), `.dev/design/ux-flows.md`, and the template `${CLAUDE_SKILL_DIR}/../core/shared/templates/ui-spec.md`.
 2. Design system basis: use the library named in the brief/architecture; if none, choose one that fits the stack and record an ADR (`library_choice`). If visual references are URLs, fetch them to extract palette/typography cues.
 3. Tokens: define colours with verified contrast (compute ratios; text ≥ 4.5:1, UI ≥ 3:1), type scale, spacing scale, radii, shadows, breakpoints, motion with reduced-motion fallback, dark-mode overrides if required. If the brief supplies brand colours, derive accessible variants rather than replacing them.
 4. Component inventory: every component the screens need, with variants, states (default/hover/focus-visible/disabled/loading/error) and a11y notes (roles, names, keyboard, focus trap, live regions, target size ≥ 24 px, prefer 44 px on touch).

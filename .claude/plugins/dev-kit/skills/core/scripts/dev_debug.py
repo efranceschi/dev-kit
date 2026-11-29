@@ -380,6 +380,38 @@ def checks(root: Path) -> list[dict]:
         add("ids_to_renumber", "warn", "plan.md has ids that sync-plan will renumber (conventions §3)", "; ".join(f"{x[0]} → {x[-1]}" for x in (IDS.findall(c) for c in rep["would_change"]) if x)[:400])  # ids only, never titles
     for w in (rep.get("warnings") or []) + (rep.get("state") or []):
         add("ids_warning", "info", w, "`dev_state.py ids check`")
+    # the record of how the work was done (3.32.0): a commit older than its task's start, a task finished with no implementer,
+    # a skill that ended without a status, an agent spawned without the task or milestone it worked on
+    try:
+        import dev_telemetry as tel
+        events = tel.read_events(dev)[0]
+    except (ImportError, OSError, ValueError):
+        events = []
+    spawned = {str(e.get("scope")) for e in events if e.get("event") == "agent_spawn" and "implementer" in str(e.get("agent") or "")}
+    for tid, t in sorted(tasks.items()):
+        if not isinstance(t, dict) or t.get("status") != "done":
+            continue
+        sha, began = t.get("commit"), t.get("started_at")
+        if sha and began:
+            when = git(root, "show", "-s", "--format=%cI", str(sha)).strip()
+            try:
+                early = bool(when) and datetime.fromisoformat(when) < datetime.fromisoformat(str(began).replace("Z", "+00:00"))
+            except ValueError:
+                early = False
+            if early:
+                add("commit_before_start", "warn", f"{tid} records commit {str(sha)[:9]}, made before the task started: the work was "
+                    "done outside this start (or the start was recorded after it)", f"commit {when}, started_at {began}")
+        if events and any(e.get("event") == "agent_spawn" for e in events) and tid not in spawned and began:
+            add("done_without_implementer", "warn", f"{tid} is done but no implementer was recorded for it: the orchestrator "
+                "built it itself (conventions §17)", f"started_at {began}")
+    gaps = [e for e in events if e.get("event") == "telemetry_gap" and e.get("kind") == "skill_end_without_status"]
+    if gaps:
+        add("skill_end_without_status", "info", "skills ended without a status (recorded as ok)",
+            ", ".join(sorted({str(e.get("skill") or "?") for e in gaps}))[:200])
+    loose = [e for e in events if e.get("event") == "agent_spawn" and not e.get("scope")]
+    if loose:
+        add("agent_without_scope", "info", f"{len(loose)} agent(s) spawned without a scope: their cost and time are not attributed "
+            "to a task or milestone", ", ".join(sorted({str(e.get("agent") or "?") for e in loose}))[:200])
     if started:
         add("round_running", "info", f"round {rnd.get('round')} started {started}", f"pids {rnd.get('pid')}/{rnd.get('child')}")
     return out

@@ -468,7 +468,7 @@ Report a bug, improvement or scope change in plain words; the kit classifies and
 
 **When:** You found a bug or want something to work differently, during or after the build.
 
-**Usage:** `/dev-kit:issue ["description" | I-003 | --from F-012 M3 | --schedule I-003 M8 | --close I-003 wontfix|duplicate]`
+**Usage:** `/dev-kit:issue ["description" | I-003 | --from F-012 M3 | --schedule I-003 M8 | --close I-003 wontfix|duplicate | --maintenance]`
 
 | Argument | Meaning |
 |---|---|
@@ -477,6 +477,7 @@ Report a bug, improvement or scope change in plain words; the kit classifies and
 | `--from F-012 M3` | promote a deferred QA finding |
 | `--schedule I-003 M8` | bring into an existing milestone |
 | `--close I-003 wontfix | duplicate I-001` | close (as duplicate of another issue) |
+| `--maintenance` | open a maintenance milestone for queued issues once every milestone is closed |
 
 **Examples:**
 

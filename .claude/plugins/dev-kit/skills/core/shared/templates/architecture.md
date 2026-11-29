@@ -72,6 +72,8 @@ Long jobs (backfills, imports, pipelines) with how to tell they finished: QA sta
 ## 8. Testing strategy and commands (summary; details in `qa/test-plan.md`)
 Pyramid per layer, tools, what must be e2e, coverage target.
 
+Each Command cell holds one command in backticks, or `n/a`; any reason (no type checker, stdlib only) goes in this paragraph, never in the cell: the kit runs the cells (`dev_state.py arch-verify` checks them).
+
 | Purpose | Command |
 |---|---|
 | install dependencies | |

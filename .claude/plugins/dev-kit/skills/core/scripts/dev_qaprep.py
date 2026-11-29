@@ -21,6 +21,9 @@ KIT = Path(__file__).resolve().parents[1]
 ALWAYS = ("code-reviewer", "security-auditor", "test-auditor", "spec-tracer", "ops-reviewer")
 OPTIONAL = ("data-reviewer", "deps-auditor", "performance-auditor", "a11y-auditor", "visual-reviewer", "copy-reviewer")
 UI_AUDITORS = ("a11y-auditor", "visual-reviewer", "copy-reviewer")
+# the release audit (release §4): the full sweep of the next release, in this order
+RELEASE_AUDITORS = ("spec-tracer", "security-auditor", "ops-reviewer", "deps-auditor", "data-reviewer", "performance-auditor",
+                    "docs-reviewer")
 HEAVY = frozenset({"test-auditor", "a11y-auditor", "visual-reviewer", "performance-auditor"})
 # the environment auditors start after the baseline (they read its runs); the static ones start at once (qa §2)
 ENVIRONMENT = frozenset({"test-auditor", "performance-auditor", "visual-reviewer", "a11y-auditor", "data-reviewer"})
@@ -131,6 +134,24 @@ def perf_targets(root: Path) -> bool:
     return False
 
 
+NA_CELL = re.compile(r"(n/?a|none|-|—|–)(?:$|[\s(:;,.—–-].*)", re.I | re.S)
+
+
+def is_na_cell(cell: str) -> bool:
+    """A §8 cell that means "no command": empty, or n/a, none or a dash, alone or followed by a reason
+    (`n/a (no type checker)`, `none — stdlib only`). Such a cell is never run (3.32.0)."""
+    c = str(cell or "").strip().strip("`").strip()
+    return not c or bool(NA_CELL.fullmatch(c))
+
+
+def cell_command(cell: str) -> str:
+    """The command of a §8 cell: the first backticked part when the cell has one (a note may follow it), else the
+    cell itself unquoted (3.32.0: `sh smoke.sh` (AC-8) used to run with the note glued on)."""
+    c = str(cell or "").strip()
+    m = re.search(r"`([^`]+)`", c)
+    return (m.group(1) if m and not is_na_cell(c) else c.strip("`")).strip()
+
+
 def arch_rows(root: Path) -> list[tuple[str, str]]:
     """(purpose, command) rows of architecture.md §8, commands unquoted; empty/n-a rows left out."""
     p = root / ".dev" / "architecture.md"
@@ -148,8 +169,8 @@ def arch_rows(root: Path) -> list[tuple[str, str]]:
         cells = [c.strip() for c in ln.strip().strip("|").split("|")]
         if len(cells) < 2 or not cells[1] or set(cells[1]) <= set("-: ") or cells[0].lower() == "purpose":
             continue
-        cmd = cells[1].strip().strip("`").strip()
-        if cmd and not re.fullmatch(r"(n/?a|none|-)", cmd, re.I):
+        cmd = cell_command(cells[1])
+        if not is_na_cell(cells[1]) and cmd:
             out.append((cells[0], cmd))
     return out
 

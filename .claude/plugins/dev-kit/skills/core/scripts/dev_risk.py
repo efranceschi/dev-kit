@@ -124,7 +124,8 @@ def check_risk_fields(tid: str, t: dict) -> list[str]:
     for o in t.get("opportunity") or []:
         if o not in OPPORTUNITIES and not re.fullmatch(r"reuse:[\w./-]+", o):
             out.append(f"{tid}: opportunity '{o}' is not one of {', '.join(OPPORTUNITIES)} or reuse:<module>")
-    if t.get("tier") not in (None, ""):
+    # a dict tier is the route recorded at start (dev_state.py begin_task), not a plan override: nothing to check (3.32.0)
+    if t.get("tier") not in (None, "") and not isinstance(t.get("tier"), dict):
         if t["tier"] not in TIERS:
             out.append(f"{tid}: tier must be one of {', '.join(TIERS)} (got '{t['tier']}')")
         elif not str(t.get("tier_reason") or "").strip():

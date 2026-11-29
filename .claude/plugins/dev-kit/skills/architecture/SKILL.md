@@ -9,7 +9,7 @@ allowed-tools: Read, Write, Edit, Bash, Grep, Glob, Agent, AskUserQuestion, WebS
 
 Kit root (`<KIT>` in shared files and agents): `${CLAUDE_SKILL_DIR}/../core`. Include `Kit root: ${CLAUDE_SKILL_DIR}/../core` in the prompt of every agent you spawn. Work from the project root (`${CLAUDE_PROJECT_DIR}`) and do not `cd` away from it.
 
-Session log: record `skill_start` / `skill_end` (with `status` and a brief `feedback` on the dev-kit itself; the script measures the duration and the plugin hooks log every agent) and pause events as `${CLAUDE_SKILL_DIR}/../core/shared/conventions.md` §13 says (allowed keys: `${CLAUDE_SKILL_DIR}/../core/shared/telemetry-schema.json`), with `python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "${CLAUDE_PROJECT_DIR}" event <type> --set key=value`. Never put project text into an event.
+Session log: record `skill_start` / `skill_end` (with `status` and a brief feedback on the dev-kit itself, e.g. `--set status=ok --improve "plan: <what to change>"` (`--worked`/`--failed`/`--improve area:text`, conventions §13); the script measures the duration and the plugin hooks log every agent) and pause events as `${CLAUDE_SKILL_DIR}/../core/shared/conventions.md` §13 says (allowed keys: `${CLAUDE_SKILL_DIR}/../core/shared/telemetry-schema.json`), with `python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "${CLAUDE_PROJECT_DIR}" event <type> --set key=value`. Never put project text into an event.
 
 Input: $ARGUMENTS
 State: !`python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "${CLAUDE_PROJECT_DIR}" status --short --quiet-if-missing`
@@ -19,7 +19,7 @@ Detected stack: !`python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_detect_sta
 `.dev/prd.md` and `.dev/brief.md` exist. Otherwise invoke the missing step first.
 
 ## Procedure
-1. Read `${CLAUDE_SKILL_DIR}/../core/shared/conventions.md`, `${CLAUDE_SKILL_DIR}/../core/shared/interview/autonomy-policy.md`, the brief (blocks 4–6, 8, 10), the PRD (NFRs, data entities implied by stories) and `.dev/decisions.md`.
+1. Read the conventions it needs, not the whole file: `python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_state.py" --root "${CLAUDE_PROJECT_DIR}" conventions 1 2 6 8 9 10 11 12 16 21` (`conventions --index` lists every section; read another one when the text below cites it), `${CLAUDE_SKILL_DIR}/../core/shared/interview/autonomy-policy.md`, the brief (blocks 4–6, 8, 10), the PRD (NFRs, data entities implied by stories) and `.dev/decisions.md`.
 2. Stack decision:
    - Brownfield (detection found manifests): keep the existing stack; only add what the PRD needs. When state has `brownfield`, reuse the `source: discovered` ADRs and `.dev/discovery.md` instead of re-deciding or duplicating them. Record `stack` in state with `dev_state.py init --stack-json '<detected json>'`.
    - Greenfield with stack chosen in the brief: use it.
@@ -30,7 +30,7 @@ Detected stack: !`python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_detect_sta
 4. Append ADRs to `.dev/decisions.md` for every non-obvious choice (`source: auto` or `user`). Add `Q-nnn` questions for choices the user may want to revisit.
 5. Persist stack: `dev_state.py init --stack-json '{"lang":..., "framework":..., "pkg":..., "test":..., "lint":..., "db":..., "detected_from":[...]}'` and `dev_state.py artifact mark architecture`. If the brief says the product has no UI (API/CLI only), record it with `dev_state.py review design n/a --note "no UI: <API|CLI|...>"`: the lifecycle then marks `ux` and `ui` as skipped and goes to planning (`conventions.md` §19).
 5a. **Diagrams**: invoke the skill `dev-kit:diagram` (Skill tool; `update` when `docs/diagrams/architecture.svg` already exists) and follow it fully. Before any code exists it draws the design as planned: the architecture, and the data model (§4) and the deployment (§7) when this architecture has them, so the board's Architecture tab shows the shape of the system from conception on, and the person reviewing the architecture sees it as pictures. It edits `.dev/architecture.md` §2, §4 and §7 (the links), which is why it runs before the mark below. Skip it only when nothing changed (`python3 -I "${CLAUDE_SKILL_DIR}/../core/scripts/dev_diagram.py" --root "${CLAUDE_PROJECT_DIR}" check --kind all` exits 0 and every kind that applies has a diagram).
-6. Run the self-check (`${CLAUDE_SKILL_DIR}/../core/shared/prompts/self-check.md`, which includes `dev_state.py xref`) and fix what it finds, then `dev_state.py artifact mark architecture`.
+6. Run `dev_state.py arch-verify` and fix every problem it lists (§8 holds one command per cell in backticks, or `n/a`, with any reason above the table, never in the cell; each program and `python3 -m` module installed; a script it runs planned by a task). Commands you can already try without code (an install, a build of an empty package, a tool's `--version`) you try once now: a command that does not work costs a whole review round later. Then run the self-check (`${CLAUDE_SKILL_DIR}/../core/shared/prompts/self-check.md`, which includes `dev_state.py xref`) and fix what it finds, then `dev_state.py artifact mark architecture`.
 7. Summarise the decisions in ≤ 10 lines and name the next step.
 
 ## `review` mode

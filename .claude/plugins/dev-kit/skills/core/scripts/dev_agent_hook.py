@@ -94,7 +94,7 @@ def subagent_transcript(payload: dict) -> str | None:
 
 
 SLOT_RE = re.compile(r"(?m)^\s*Slot:\s*(\d{1,3})\b")
-SCOPE_RE = re.compile(rf"(?m)^\s*Scope:\s*({dids.TASK}|{dids.MILESTONE}|hotfix-{dids.TASK})\b")
+SCOPE_RE = re.compile(rf"(?m)^\s*Scope:\s*({dids.TASK}|{dids.MILESTONE}|{dids.RELEASE}|release|hotfix-{dids.TASK})\b")
 AGENT_TOOLS = ("Agent", "Task")
 # the read-only kit agents: a permission of theirs denied in a round child is recorded as skipped by the auditor (§17)
 AUDITOR_AGENTS = {"a11y-auditor", "code-reviewer", "copy-reviewer", "data-reviewer", "deps-auditor", "design-reviewer",
