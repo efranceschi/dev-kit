@@ -844,6 +844,25 @@ class BoardTest(unittest.TestCase):
         self.assertIn("code-reviewer finished · QA gate of M1 · 2 medium", texts)
         self.assertIn("/dev-kit:qa started (M1)", texts)
 
+    def test_qa_detail_tells_challengers_from_auditors_of_the_same_role(self):
+        mod = self._mod()
+        qa = self.root / ".dev" / "qa" / "M1"
+        qa.mkdir(parents=True)
+        (qa / "plan-round-1.json").write_text(json.dumps({"round": 1, "auditors": [
+            {"agent": "code-reviewer", "action": "spawn", "slot": 1}, {"agent": "test-auditor", "action": "spawn", "slot": 2}]}))
+        self.ds("event", "skill_start", "--set", "skill=qa", "--set", "scope=M1")
+        for agent, slot in (("code-reviewer", 1), ("test-auditor", 2)):
+            self.ds("event", "agent_spawn", "--set", f"agent={agent}", "--set", "scope=M1", "--set", f"slot={slot}")
+        self.ds("event", "agent_end", "--set", "agent=code-reviewer", "--set", "scope=M1", "--set", "slot=1", "--set", "status=ok")
+        # code-reviewer delivered: its finding is challenged by test-auditor on slot 3 while the test auditor still runs
+        self.ds("event", "agent_spawn", "--set", "agent=test-auditor", "--set", "scope=M1", "--set", "slot=3")
+        self.ds("event", "agent_end", "--set", "agent=test-auditor", "--set", "scope=M1", "--set", "slot=3", "--set", "status=ok")
+        r = mod.build_state(self.root)["milestones"][0]["qa"]["round"]
+        self.assertEqual({a["agent"]: a["state"] for a in r["auditors"]}, {"code-reviewer": "done", "test-auditor": "running"})
+        self.assertEqual(r["spawned"], 2)
+        self.assertEqual([x["agent"] for x in r["done"]], ["code-reviewer"])
+        self.assertEqual([(c["agent"], c["slot"], c["state"]) for c in r["challengers"]], [("test-auditor", 3, "done")])
+
     def test_every_agent_has_a_short_role(self):
         mod = self._mod()
         agents = sorted(p.stem for p in mod.AGENTS_DIR.glob("*.md"))

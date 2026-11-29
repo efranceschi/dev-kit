@@ -825,6 +825,27 @@ def lifecycle(auto: dict) -> dict:
             "max_fix_rounds": auto.get("max_fix_rounds_per_gate") or d["max_fix_rounds_per_gate"]}
 
 
+def qa_planned_slots(dev: Path, m: str, n: int) -> dict[str, int]:
+    """agent -> slot of the auditors `qa-plan` spawns in round n (empty without a plan: an older round)."""
+    try:
+        plan = json.loads((dev / "qa" / m / f"plan-round-{n}.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    rows = plan.get("auditors") if isinstance(plan, dict) else None
+    return {str(r["agent"]): int(r["slot"]) for r in rows or [] if isinstance(r, dict) and r.get("action") == "spawn"
+            and str(r.get("slot") or "").isdigit()}
+
+
+def is_challenger(e: dict, planned: dict[str, int]) -> bool:
+    if not planned:
+        return False
+    a = _short(e.get("agent"))
+    if a not in planned:
+        return True
+    slot = e.get("slot")
+    return str(slot).isdigit() and int(slot) != planned[a]
+
+
 def qa_detail(dev: Path, m: str, info: dict, events: list[dict], run: dict | None) -> dict:
     """QA rounds of one milestone: past rounds (gate events), the last score breakdown (qa/<M>/scores.json) and,
     while a qa run is open on it, which auditors already finished and which are still running."""
@@ -849,9 +870,24 @@ def qa_detail(dev: Path, m: str, info: dict, events: list[dict], run: dict | Non
                                  for d, v in sorted(dims.items()) if isinstance(v, dict) and v.get("ok") is False]}
     if run:
         start = _ts(run["started_at"])
-        mine = [e for e in events if e.get("session") == run["session"] and _ts(e.get("ts")) >= start
+        allm = [e for e in events if e.get("session") == run["session"] and _ts(e.get("ts")) >= start
                 and e.get("event") in ("agent_spawn", "agent_end") and _short(e.get("agent")) in QA_AGENTS
                 and (not e.get("scope") or e.get("scope") == m)]
+        # challengers start while auditors still run (qa-challenges), often with an auditor's own role: the round's
+        # plan (qa-plan) names each auditor's slot, so a spawn on another slot, or of a role not planned, challenges
+        planned = qa_planned_slots(dev, m, out["runs"] + 1)
+        chal = [e for e in allm if is_challenger(e, planned)]
+        mine = [e for e in allm if not is_challenger(e, planned)]
+        challengers: dict = {}
+        for e in chal:
+            key = (_short(e.get("agent")), e.get("slot"))
+            x = challengers.setdefault(key, {"agent": key[0], "slot": key[1], "state": "running", "model": None, "started_at": None,
+                                             "duration_s": None})
+            if e["event"] == "agent_spawn":
+                x.update(started_at=e.get("ts"), model=e.get("model") or x["model"], state="running", duration_s=None)
+            else:
+                x.update(state="done" if e.get("status") in (None, "ok", "done") else str(e.get("status")),
+                         duration_s=e.get("duration_s"), model=e.get("model") or x["model"])
         done = [{"agent": _short(e.get("agent")), "findings": e.get("findings"), "status": e.get("status"), "at": e.get("ts")}
                 for e in mine if e["event"] == "agent_end"]
         started = [_short(e.get("agent")) for e in mine if e["event"] == "agent_spawn"]
@@ -865,7 +901,7 @@ def qa_detail(dev: Path, m: str, info: dict, events: list[dict], run: dict | Non
                 x.update(state="done" if e.get("status") in (None, "ok", "done") else str(e.get("status")), findings=e.get("findings"),
                          duration_s=e.get("duration_s"), model=e.get("model") or x["model"])
         out["round"] = {"n": out["runs"] + 1, "started_at": run["started_at"], "done": done,
-                        "spawned": len(started), "auditors": list(auditors.values())}
+                        "spawned": len(started), "auditors": list(auditors.values()), "challengers": list(challengers.values())}
     return out
 
 
@@ -1025,7 +1061,7 @@ def build_state(root: Path, board: dict | None = None) -> dict:
         # empty fields are left out: a large project sends ~1,000 tasks on every change
         tasks[tid] = {k: t.get(k) for k in ("title", "milestone", "type", "status", "lane", "deps", "commit",
                                             "blocked_reason", "started_at", "done_at", "source", "seq", "dep_reasons",
-                                            "question", "blocked_count") if t.get(k) not in (None, [], "")}
+                                            "question", "blocked_count", "land_held") if t.get(k) not in (None, [], "")}
         tasks[tid]["acceptance"] = len(t.get("acceptance") or [])
     events = _task_events(root)
     order = store.milestone_order()

@@ -2,6 +2,15 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.31.1 — 2026-11-29
+
+Eduardo asked to check that the board works with the changes of 3.28 to 3.31. It was checked on a test project driven by the real commands: a rolling pool, a QA round planned by `qa-plan`, an auditor delivering while the others ran, its challenger started by `qa-challenges`, `hard-floor run` failing on a committed key, and `land` held on a red suite. Three problems showed up.
+
+### Fixed
+- The `qa_plan`, `qa_baseline` and `qa_close` events, and the older `ids` and `verify_bisect`, were missing from `telemetry-schema.json`, so they were dropped without a word and never reached the session log or feedback. They are in the schema now, and a test checks that every event the scripts emit is in it.
+- A challenger started while the auditors still run often has the role of an auditor still at work (test-auditor challenges a code finding). On the board, the two shared one row: the auditor showed as done when its challenger finished, and the challenger counted in "N of M auditors done". The board now tells them apart by the slot `qa-plan` gave each auditor (`qa-challenges` gives challengers the next free slots) and lists the challengers in their own "Challengers" section of the QA panel.
+- A task held by `land` (exit 9: the full suite running, or red) looked like an ordinary task in progress with no agent. `land` now records `land_held` on the task until it lands, and the board shows "Waiting to land" on its card and on its chip, with the reason as the tooltip.
+
 ## 3.31.0 — 2026-11-29
 
 The other two speed proposals Eduardo approved. The full suite stopped the implementers while it ran, and the challengers of a QA round started only after the slowest auditor had returned.

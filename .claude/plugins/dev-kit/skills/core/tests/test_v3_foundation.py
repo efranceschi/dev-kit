@@ -114,6 +114,15 @@ class TestTelemetrySchema(Base):
         for ev in ("agent_spawn", "agent_end", "telemetry_gap", "flow", "scope", "agent_result"):
             self.assertIn(ev, doc["events"])
 
+    def test_every_event_the_scripts_emit_is_in_the_schema(self) -> None:
+        # an event outside the allowlist is dropped silently (safe_emit), so the board and feedback never see it
+        import re
+        doc = json.loads((CORE / "shared" / "telemetry-schema.json").read_text(encoding="utf-8"))
+        used = set()
+        for f in (CORE / "scripts").glob("*.py"):
+            used |= set(re.findall(r'(?:store|self)\.event\(\s*"([a-z_]+)"', f.read_text(encoding="utf-8")))
+        self.assertEqual(sorted(used - set(doc["events"])), [])
+
 
 class TestSkillDuration(Base):
     def test_duration_is_measured_by_the_script(self) -> None:

@@ -1241,6 +1241,7 @@
       h("div", { class: "tcard-meta" },
         wait.length ? h("span", { class: "chip wait", text: tr("Waiting on {v}", { v: wait.join(", ") }) }) : null,
         t.status === "todo" && !wait.length && !isNext ? h("span", { class: "chip ready", text: tr("Ready") }) : null,
+        heldChip(t),
         t.acceptance ? h("span", { title: tr("Acceptance criteria"), text: tr("{acceptance} AC", { acceptance: t.acceptance }) }) : null,
         t.status === "in_progress" && t.started_at ? h("span", { text: tr("started {v}", { v: ago(parseT(t.started_at)) }) }) : null,
         t.status === "done" && t.done_at ? h("span", { text: tr("done {v}", { v: fmtDT(parseT(t.done_at)) }) }) : null,
@@ -1866,7 +1867,11 @@
   const STAGE_ICON = { done: "✓", current: "●", upcoming: "○", failed: "✕", na: "–" };
   function runChip(t) {
     return h("button", { type: "button", class: "run-chip", "data-tid": t.id, title: tr("{id} {title}. Open details", { id: t.id, title: t.title }), onclick: () => openTask(t.id) },
-      h("span", { class: "tid", text: t.id }), h("span", { class: "run-title", text: t.title }), agentsOn(t.id).slice(0, 2).flatMap((a) => agentBits(a)));
+      h("span", { class: "tid", text: t.id }), h("span", { class: "run-title", text: t.title }), heldChip(t), agentsOn(t.id).slice(0, 2).flatMap((a) => agentBits(a)));
+  }
+  /** A task whose report waits to land (the full suite runs, or it is red): dev_state.py land held it (exit 9). */
+  function heldChip(t) {
+    return t.status === "in_progress" && t.land_held ? h("span", { class: "chip wait", title: t.land_held.reason || "", text: tr("Waiting to land") }) : null;
   }
   /** One line of who is at work: the first `n` chips, then one "+N" chip (named by role) that opens them all, so 23
    *  agents do not push the kanban off the screen. `make` builds fresh chips each time (the list keeps its handlers). */
@@ -2140,6 +2145,11 @@
       h("span", { class: "sub", text: a.duration_s != null ? dur(a.duration_s) : a.started_at ? tr("for {v}", { v: dur((Date.now() - parseT(a.started_at)) / 1000) }) : "" }),
       a.findings ? h("span", { class: "sub", text: Object.entries(a.findings).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(", ") }) : null)))
       : h("div", { class: "empty", text: x.running ? tr("Auditors starting") : x.passed ? tr("The gate passed") : tr("No round running now") });
+    const challengers = r && r.challengers && r.challengers.length ? h("ul", { class: "list" }, r.challengers.map((a) => h("li", {},
+      h("span", { class: "id", text: a.agent }), h("span", { class: `chip ${a.state === "running" ? "wait" : a.state === "done" ? "ready" : "bad"}`, text: a.state }),
+      a.model ? h("span", { class: "chip", text: a.model }) : null,
+      h("span", { class: "sub", text: a.duration_s != null ? dur(a.duration_s) : a.started_at ? tr("for {v}", { v: dur((Date.now() - parseT(a.started_at)) / 1000) }) : "" }))))
+      : null;
     const last = x.qa.last;
     const report = hasDoc(`qa/${m.id}/report.md`) ? `qa/${m.id}/report.md` : null;
     const blocking = !x.passed && last && last.blocking && last.blocking.length ? h("ul", { class: "list" }, last.blocking.map((f) => h("li", {},
@@ -2152,7 +2162,7 @@
     const cols = ["todo", "in_progress", "blocked", "done"].map((k) => [k, x.fixes.filter((t) => t.status === k)]).filter(([, v]) => v.length);
     const fixes = cols.length ? h("div", { class: "qa-fixes" }, cols.map(([k, v]) => h("div", { class: `qa-fix-col s-${k}` },
       h("div", { class: "list-title", text: `${stLabel(k)} ${v.length}` }), v.map((t) => h("button", { type: "button", class: "run-chip", "data-tid": t.id, title: `${t.id} ${t.title || ""}`, onclick: () => openTask(t.id) },
-        h("span", { class: "tid", text: t.id }), h("span", { class: "run-title", text: t.title })))))) : h("div", { class: "empty", text: tr("No fix tasks") });
+        h("span", { class: "tid", text: t.id }), h("span", { class: "run-title", text: t.title }), heldChip(t)))))) : h("div", { class: "empty", text: tr("No fix tasks") });
     const hf = m.hard_floor && m.hard_floor.checks ? h("ul", { class: "list" }, Object.entries(m.hard_floor.checks).map(([n, c]) => h("li", {},
       h("span", { class: "id", text: c.status === "fail" ? "✕" : c.status === "pass" ? "✓" : "–" }), h("span", { text: n }),
       c.severity ? h("span", { class: "chip", text: c.severity }) : null, c.task ? h("span", { class: "sub", text: c.task }) : null)))
@@ -2161,7 +2171,7 @@
       (m.exit_check.acs || []).length ? tr("acs: {v}", { v: (m.exit_check.acs || []).join(", ") }) : null].filter(Boolean).join(" · "))
       : h("div", { class: "empty", text: tr("No exit_check in the plan for this milestone") });
     const problems = (m.gate_checks || []).length ? h("ul", { class: "list" }, m.gate_checks.map((g) => h("li", {}, h("span", { class: "id", text: g.hard ? "⛔" : "!" }), h("span", { text: gateText(g.text) })))) : null;
-    fill(box, sect(tr("Auditors{v}", { v: r ? tr(" · round {n}", { n: r.n }) : "" }), auditors), sect(tr("Blocking findings open"), openBugs && funOn() ? bugTrail(openBugs) : null, blocking, report ? h("p", { class: "sub" }, docLink(report, tr("Open the QA report"))) : null),
+    fill(box, sect(tr("Auditors{v}", { v: r ? tr(" · round {n}", { n: r.n }) : "" }), auditors), challengers ? sect(tr("Challengers"), challengers) : null, sect(tr("Blocking findings open"), openBugs && funOn() ? bugTrail(openBugs) : null, blocking, report ? h("p", { class: "sub" }, docLink(report, tr("Open the QA report"))) : null),
       sect(tr("Fixes"), fixedN && funOn() ? swatter(fixedN) : null, fixes), sect(tr("Hard floor"), hf), sect(tr("Exit check"), ex), problems ? sect(tr("What still stops the gate"), problems) : null);
   }
 

@@ -2605,6 +2605,13 @@ def cmd_qa_challenges(store: Store, a: argparse.Namespace) -> None:
     if n > 1 and pf.exists():
         with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
             prev = [score_mod.dedupe_key(x) for x in score_mod.load_previous(pf)]
+    # a slot no auditor of the round holds, so the fence, the hooks and the board tell a challenger from the auditor
+    # of the same role that may still be running
+    taken = [int(r["slot"]) for r in (json.loads(qa_plan_path(store, m, n).read_text(encoding="utf-8")).get("auditors") or [])
+             if str(r.get("slot") or "").isdigit()] if qa_plan_path(store, m, n).exists() else []
+    sd = store.dev / "run" / "slots"
+    taken += [int(x.stem) for x in sd.glob("*.json") if x.stem.isdigit()] if sd.is_dir() else []
+    next_slot = max(taken, default=0) + 1
     owed = []
     for f in data.get("findings") or []:
         if not isinstance(f, dict) or f.get("legacy") or f.get("out_of_scope") or str(f.get("severity")) not in block_on:
@@ -2615,8 +2622,9 @@ def cmd_qa_challenges(store: Store, a: argparse.Namespace) -> None:
         ref = f"{ag}:{f.get('id')}"
         full = finding_of(store, m, ref)
         owed.append({"finding": ref, "severity": f.get("severity"), "title": f.get("title"), "file": f.get("file"),
-                     "line": f.get("line"), "challenger": pick_challenger(store, m, full),
+                     "line": f.get("line"), "challenger": pick_challenger(store, m, full), "slot": next_slot,
                      "output": f".dev/qa/{m}/challenges/{ag}-{f.get('id')}.json"})
+        next_slot += 1
     if a.json:
         print(json.dumps({"auditor": ag, "owed": owed}, indent=2, ensure_ascii=False))
         return
@@ -2626,7 +2634,7 @@ def cmd_qa_challenges(store: Store, a: argparse.Namespace) -> None:
     for o in owed:
         ch = o["challenger"]
         print(f"{o['finding']} ({o['severity']}) {o['title']}: challenge with {ch['agent']} on {ch['model']} / {ch['effort']} "
-              f"({ch['why']}) · Output file: {o['output']} · its `finding` is {o['finding']}")
+              f"({ch['why']}) · Slot: {o['slot']} · Output file: {o['output']} · its `finding` is {o['finding']}")
 
 
 def files_fp(store: Store, files: list[str]) -> str:
@@ -4730,8 +4738,12 @@ def cmd_land(store: Store, a: argparse.Namespace) -> None:
         fail(f"{a.task} is already done")
     hold = suite_hold(store, t)
     if hold:
+        t["land_held"] = {"reason": hold[:200], "at": now()}  # the board shows the card as waiting to land
+        store.save()
         print(f"land {a.task}: held, {hold}; the report waits, the other implementers keep working")
         sys.exit(9)
+    if t.pop("land_held", None) is not None:
+        store.save()
     slots = {}
     sd = store.dev / "run" / "slots"
     for f in sorted(sd.glob("*.json")) if sd.exists() else []:

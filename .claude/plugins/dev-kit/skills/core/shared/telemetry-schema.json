@@ -1,5 +1,5 @@
 {
-  "$comment": "Allowed keys per telemetry event (conventions.md \u00a713). dev_telemetry.py validates every event against this file; skills reference it instead of listing keys. Kinds: num, bool, tok (id or short lowercase token), counts, dims, delta, mtok, numdict, feedback.",
+  "$comment": "Allowed keys per telemetry event (conventions.md §13). dev_telemetry.py validates every event against this file; skills reference it instead of listing keys. Kinds: num, bool, tok (id or short lowercase token), counts, dims, delta, mtok, numdict, feedback.",
   "version": 1,
   "common": {
     "parent_session": "tok",
@@ -307,6 +307,36 @@
       "slots": "num",
       "kept": "num",
       "adopted": "num"
+    },
+    "ids": {
+      "transition": "tok",
+      "count": "num"
+    },
+    "verify_bisect": {
+      "commit": "tok",
+      "task": "tok",
+      "steps": "num"
+    },
+    "qa_plan": {
+      "scope": "tok",
+      "spawn": "num",
+      "keep": "num",
+      "carry": "num",
+      "skipped": "num"
+    },
+    "qa_baseline": {
+      "scope": "tok",
+      "suite": "tok",
+      "lint": "tok",
+      "typecheck": "tok"
+    },
+    "qa_close": {
+      "scope": "tok",
+      "verdict": "tok",
+      "fix_tasks": "num",
+      "mediums": "num",
+      "facts": "num",
+      "legacy": "num"
     }
   }
 }
