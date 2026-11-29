@@ -31,6 +31,7 @@ Use exactly these key names and values: `state` (not `status`) in `previous`, th
       "acceptance_ref": "AC-4 | null",
       "task_ref": "T-003 | null",
       "effort": "S | M | L",
+      "verify_by": "how to prove the fix: a command that fails now and passes once fixed, or file:line steps (≤300 chars; required from medium up)",
       "in_change": "true | false (re-runs of document reviews only, see below)",
       "contradicts": "F-nnn when the recommendation reverses an earlier one (optional)",
       "confidence": "high | low (optional; low counts half)",
@@ -53,7 +54,9 @@ Use exactly these key names and values: `state` (not `status`) in `previous`, th
 }
 ```
 
-Re-runs (delta mode, round ≥ 2): your prompt lists the previous round's findings of your dimension. For **each** of them, verify it against the current code or artifact and report it in `previous` as `closed` (fixed, with evidence) or `open` (still there). An omitted previous finding counts as open. Do not repeat a previous finding in `findings`; report there only what is new. New `low` findings are recorded but do not affect the score in a re-run, so spend your effort on closing the old ones and on anything new that is medium or worse.
+`verify_by` (required for `critical`, `high` and `medium`; optional for `low`): how to prove the fix, at most 300 characters. Prefer one command that **fails now and passes once the problem is fixed** and that reproduces the `failure_scenario` itself (a targeted test, `curl` with the payload, a query), runnable with the project's own commands; when there is none, a few short steps with `file:line` and what to look for. Never a secret, a production URL or anything destructive. The fix task carries it: the implementer runs it before and after the fix, and the next round starts from it. `dev_score.py check` warns (`?`, the file stays valid) when one is missing.
+
+Re-runs (delta mode, round ≥ 2): your prompt lists the previous round's findings of your dimension, each with its `verify_by` when it had one, and the checks the previous round could not do (`Not run last round:`). For **each** of them, verify it against the current code or artifact and report it in `previous` as `closed` (fixed, with evidence) or `open` (still there). An omitted previous finding counts as open. Start from its `verify_by`, but do not close a finding only because that check passes: confirm the `failure_scenario` no longer happens, and look at what the fix changed around it. Try again what is in `Not run last round:` when your dimension needs it, and list in `stats.not_run` what is still left. Do not repeat a previous finding in `findings`; report there only what is new. New `low` findings are recorded but do not affect the score in a re-run, so spend your effort on closing the old ones and on anything new that is medium or worse.
 
 Incremental audits (`conventions.md` §18):
 - `Baseline: <path>` in your prompt holds the suite, lint, type-check, data smoke and harness results of this round. Read it; do not run those again. Run a command yourself only for what the baseline lacks and your dimension needs (a scanner, one targeted test, a query), and say so in `stats`.

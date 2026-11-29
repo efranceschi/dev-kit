@@ -252,6 +252,38 @@ class TestFixTasks(Base):
                                           "--include", "F-003", "--json").stdout)
         self.assertEqual((again["created"], sorted(again["skipped"])), ([], ["F-001", "F-003"]))
 
+    def test_fix_task_carries_the_finding_and_its_verify_by(self) -> None:
+        self.init_with_plan()
+        self._findings(1, [
+            {"id": "F-001", "severity": "high", "title": "Empty password accepted", "file": "src/a.py", "line": 12,
+             "evidence": "POST /login with password '' returns 200", "failure_scenario": "empty password -> session created",
+             "verify_by": "pytest tests/test_login.py -k empty_password", "auditor": "code-reviewer"},
+            {"id": "F-002", "severity": "high", "title": "No rate limit", "file": "src/b.py", "auditor": "security-auditor"}])
+        out = self._fix()
+        tid1, tid2 = (x.split("=")[0] for x in out["created"])
+        t1, t2 = self.state()["tasks"][tid1], self.state()["tasks"][tid2]
+        self.assertEqual(t1["test_notes"], "verify: pytest tests/test_login.py -k empty_password")
+        self.assertEqual(t1["finding"]["line"], 12)
+        self.assertEqual(t2["test_notes"], "regression test for F-002")               # no verify_by: as before
+        brief = self.run_state("brief", tid1).stdout
+        self.assertIn("Finding F-001 (high) that this fix closes", brief)
+        self.assertIn("where: src/a.py:12", brief)
+        self.assertIn("evidence: POST /login with password '' returns 200", brief)
+        self.assertIn("verify (run it before the fix: it must fail; after: it must pass): pytest tests/test_login.py", brief)
+        self.assertIn("## 3. Identifiers", brief)                                    # the conventions it needs
+        self.assertIn("## 6. Autonomy rule", brief)
+        self.assertNotIn("## 7. Severity", brief)
+        b2 = self.run_state("brief", tid2).stdout
+        self.assertIn("Finding F-002 (high)", b2)
+        self.assertNotIn("verify (run it", b2)
+
+    def test_conventions_prints_only_the_sections_asked(self) -> None:
+        out = self.run_state("conventions", "7", "§3").stdout
+        self.assertTrue(out.startswith("## 7. Severity"))
+        self.assertIn("## 3. Identifiers", out)
+        self.assertNotIn("## 4. Task format", out)
+        self.assertLess(len(out), 40000)
+
     def _findings(self, round_n: int, items: list) -> None:
         f = self.root / ".dev" / "qa" / "M1" / "findings.json"
         f.parent.mkdir(parents=True, exist_ok=True)

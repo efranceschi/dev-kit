@@ -165,5 +165,36 @@ class TestConsolidateAndSelect(Helpers):
         self.assertEqual(set(out["carry"]), {"deps-auditor", "ops-reviewer", "visual-reviewer"})
 
 
+class TestVerifyBy(Helpers):
+    def test_check_warns_without_failing_and_cuts_long_ones(self) -> None:
+        p = self.write("code-reviewer.json", {"auditor": "code-reviewer", "verdict": "fail", "findings": [
+            {"id": "F-001", "severity": "high", "title": "a"},
+            {"id": "F-002", "severity": "medium", "title": "b", "verify_by": "x" * 400},
+            {"id": "F-003", "severity": "low", "title": "c"},
+            {"id": "F-004", "severity": "critical", "title": "d", "verify_by": ["pytest -k AC_2", "expect 422"]}]})
+        out = self.sc("check", "--fix", str(p), expect=0).stdout
+        self.assertIn("? findings[0] F-001 (high) has no verify_by", out)
+        self.assertNotIn("F-003", out.split("?", 1)[1] if "?" in out else "")   # a low needs none
+        data = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(len(data["findings"][1]["verify_by"]), 300)
+        self.assertEqual(data["findings"][3]["verify_by"], "pytest -k AC_2 ; expect 422")
+        rep = json.loads(self.sc("check", "--json", str(p), expect=0).stdout)
+        self.assertEqual(len(rep[0]["warnings"]), 1)
+
+    def test_consolidate_keeps_verify_by_on_open_findings(self) -> None:
+        a = self.write("code-reviewer.json", {"auditor": "code-reviewer", "findings": [
+            {"id": "X1", "severity": "high", "title": "empty password", "file": "src/a.py", "line": 3,
+             "verify_by": "pytest tests/test_login.py -k empty"}]})
+        self.sc("consolidate", "--scope", "M1", "--round", "1", "--out-dir", str(self.root / "qa"), "--root", str(self.root), str(a), expect=0)
+        r1 = json.loads((self.root / "qa" / "findings-round-1.json").read_text(encoding="utf-8"))
+        self.assertEqual(r1["findings"][0]["verify_by"], "pytest tests/test_login.py -k empty")
+        a2 = self.write("code-reviewer.json", {"auditor": "code-reviewer", "findings": [],
+                                                "previous": [{"id": "F-001", "state": "open", "partial": True}]})
+        self.sc("consolidate", "--scope", "M1", "--round", "2", "--out-dir", str(self.root / "qa"), "--root", str(self.root),
+                "--previous", str(self.root / "qa" / "findings-round-1.json"), str(a2), expect=0)
+        r2 = json.loads((self.root / "qa" / "findings.json").read_text(encoding="utf-8"))
+        self.assertEqual(r2["findings"][0]["verify_by"], "pytest tests/test_login.py -k empty")
+
+
 if __name__ == "__main__":
     unittest.main()

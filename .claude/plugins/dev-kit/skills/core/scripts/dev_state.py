@@ -12,7 +12,9 @@ Subcommands
   strings       user-facing strings added since a commit (--since SHA [--worktree]), for the copy review
   contrast      WCAG contrast of the colour token pairs in ui-spec.md (--pairs fg/bg,… or automatic)
   lock          acquire | release | status NAME: one holder at a time for an exclusive resource (--holder --ttl --wait)
-  brief T       base prompt of an implementer for task T (languages, commands, verification rule, history, tier, route)
+  brief T       base prompt of an implementer for task T (languages, commands, verification rule, history, tier, route,
+                the finding a fix task closes, and the conventions sections an implementer needs: §3, §6)
+  conventions N [N ...]  print only these sections of shared/conventions.md (an agent reads what it needs, not 105 KB)
   tier T        risk tier of a task (rule from objective signals and the plan's risk fields) and its model/effort
                 route (dev_router.py); --json
   set-risk T    set the risk fields of a task in plan.md and state (--risk --complexity --uncertainty --opportunity
@@ -54,6 +56,11 @@ Subcommands
                 expedite issue (one per check) and a Needs-you item
   qa-decide M continue|accept|replan [--rounds N] [--note]: QA rounds used up
   add-task      create a task in state and plan.md
+  land T        integrate a delegated task with no model: slot apply, shared-file check, lint, type-check, affected
+                tests (--test), facts of the report, commit in autonomy.commit_style, done, worktree removed
+  selfcheck T   the task's ACs that no test names (implementer step 4b), from its worktree or the checkout
+  qa-close M --round N  close a QA round with no model: check, score, consolidate, cleanup, facts, ledger, legacy
+                issues, challenges owed, fix tasks (and the mediums a minimum needs), report tables (qa §3-§4)
   fix-tasks     one fix task per blocking finding of a findings file (--from --milestone; idempotent)
   add-question  append a non-blocking question to open-questions.md (--options a|b --recommended a: the board
                 shows them with the question)
@@ -3507,6 +3514,77 @@ def check_base(store: Store, base: str, t: dict) -> str | None:
     return None
 
 
+DEP_DIRS = ("node_modules", ".venv")
+MANIFEST_RE = re.compile(r"(^|/)(package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|pyproject\.toml|"
+                         r"poetry\.lock|uv\.lock|Pipfile(\.lock)?)$")
+
+
+def link_worktree_deps(store: Store, wt: Path, t: dict) -> list[str]:
+    """What the implementer did by hand in its step 3a: link the Project root's installed dependencies (node_modules,
+    .venv) into a new worktree, so it runs the tests without installing; never for a task that changes a manifest or
+    a lockfile (it installs into its own worktree). A link git does not ignore is removed again and reported."""
+    out = []
+    if any(MANIFEST_RE.search(str(f)) for f in t.get("files") or []):
+        return ["not linked: the task changes a manifest or lockfile (install into this worktree, never through a link)"]
+    for d in DEP_DIRS:
+        src, dst = store.root / d, wt / d
+        if not src.is_dir() or dst.exists() or dst.is_symlink():
+            continue
+        try:
+            dst.symlink_to(src, target_is_directory=True)
+        except OSError as e:
+            out.append(f"{d}: not linked ({e})")
+            continue
+        if _gitc(wt, "check-ignore", "-q", d, timeout=30).returncode != 0:
+            dst.unlink()
+            out.append(f"{d}: not linked: git does not ignore a link named {d} (a `{d}/` rule with a trailing slash does not "
+                       f"match a symlink; add `{d}` to .gitignore)")
+            continue
+        out.append(f"{d} linked from the Project root")
+    return out
+
+
+def task_acs(t: dict) -> list[str]:
+    return sorted({m.group(0).upper() for x in t.get("acceptance") or [] for m in re.finditer(rf"\b{dids.AC}\b", str(x))},
+                  key=lambda x: int(re.sub(r"\D", "", x) or 0))
+
+
+TEST_PATH_RE = re.compile(r"(^|/)(tests?|__tests__|spec|e2e)(/|$)|[._-](test|spec)s?\.[a-z0-9]+$|(^|/)test_[^/]+$|_test\.[a-z0-9]+$", re.I)
+
+
+def cmd_selfcheck(store: Store, a: argparse.Namespace) -> None:
+    """The task's ACs that no test names (implementer step 4b, conventions.md §3: a test names its AC id in its name or
+    a comment), searched in the task's worktree (or --cwd, else the checkout) by git's tracked and new files. Exit 1
+    when one is missing."""
+    store.load()
+    t = store.task(a.task)
+    acs = task_acs(t)
+    cwd = Path(a.cwd) if a.cwd else None
+    if cwd is None:
+        wts = [r for r in open_slots(store).values() if r.get("task") == a.task and r.get("worktree")]
+        cwd = Path(wts[0]["worktree"]) if wts else store.root
+    r = _gitc(cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", timeout=60)
+    files = [x for x in (r.stdout or "").split("\0") if x and TEST_PATH_RE.search(x)]
+    found: dict[str, list[str]] = {ac: [] for ac in acs}
+    for rel in files:
+        try:
+            text = (cwd / rel).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for ac in acs:
+            if re.search(rf"\b{re.escape(ac)}\b", text, re.I) or re.search(rf"\b{re.escape(ac.replace('-', '_'))}\b", text, re.I):
+                found[ac].append(rel)
+    missing = [ac for ac, v in found.items() if not v]
+    res = {"task": a.task, "acs": acs, "in_tests": {k: v[:5] for k, v in found.items() if v}, "missing": missing, "searched": len(files)}
+    if a.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"selfcheck {a.task}: {len(acs) - len(missing)} of {len(acs)} AC(s) named in a test ({len(files)} test file(s) searched)"
+              + "".join(f"\n  missing {ac}: name it in a test (its name or a comment)" for ac in missing))
+    if missing:
+        sys.exit(1)
+
+
 def open_worktree(store: Store, tid: str, t: dict) -> dict:
     """The task's own worktree (.dev/run/worktrees/T-nnn on dev-kit/T-nnn), created by the kit from the work branch
     (or the task's pipeline branch), never left to the agent tool. A branch left by an earlier attempt is reused."""
@@ -3667,12 +3745,15 @@ def cmd_slot(store: Store, a: argparse.Namespace) -> None:
                 fail("slot open --worktree needs --task")
             wt = open_worktree(store, a.task, t)
             rec.update({k: wt[k] for k in ("worktree", "branch", "base_ref", "base_sha")})
+            wt["deps"] = link_worktree_deps(store, Path(wt["worktree"]), t)
         store.stage(path, json.dumps(rec, indent=2) + "\n")
         store.log(f"slot {a.n} open" + (f" for {a.task}" if a.task else "") + (f" in {wt['worktree']}" if wt else ""))
         print(f"slot {a.n}: fence on {', '.join(files + allow) or '-'}" + (" (+ their tests, changelog.d/, docs/setup.d/)" if files else ""))
         if wt:
             print(f"worktree: {wt['worktree']} on {wt['branch']} from {wt['base_ref']} {wt['base_sha'][:7]}"
                   + (" (earlier attempt kept)" if wt["reused"] else "") + (" (made outside the kit, reused)" if wt.get("foreign") else ""))
+            for line in wt.get("deps") or []:
+                print(f"dependencies: {line}")
         return
     try:
         rec = json.loads(path.read_text(encoding="utf-8"))
@@ -4104,6 +4185,511 @@ def cmd_add_task(store: Store, a: argparse.Namespace) -> None:
     print(tid)
 
 
+QA_LABELS = {  # the report tables' labels; the board's catalogs (shared/board/i18n) translate them
+    'score': 'Quality score',
+    'dimension': 'Dimension',
+    'score_col': 'Score',
+    'min': 'Minimum',
+    'auditors': 'Auditors',
+    'blocking_col': 'Blocking',
+    'overall': 'Overall',
+    'cutoff': 'cut-off',
+    'delta': 'Round {n}: closed {closed} · still open {still_open} · new {new_scored} · deferred {new_deferred}',
+    'verification': 'Verification: {with_vb} of {prev} previous blocking findings carried verify_by; of those {closed} closed, {open} still open, {partial} partly fixed.',
+    'reused': 'Reused work',
+    'reused_line': '{d}: {review} reviewed ({spot} spot checks) · {reuse} reused (verified unchanged)',
+    'carried': 'Carried (nothing new in their dimension): {x}',
+    'blocking': 'Blocking findings (critical / high)',
+    'nonblocking': 'Non-blocking findings (medium / low)',
+    'contested': 'Contested',
+    'deferred': 'Deferred findings',
+    'legacy': 'Pre-existing (not scored)',
+    'id': 'id',
+    'severity': 'severity',
+    'title': 'title',
+    'where': 'file:line',
+    'task': 'fix task',
+    'action': 'action',
+    'issue': 'issue',
+    'challenger': 'challenger',
+    'none': 'none',
+    'fix': 'fix task {t}',
+    'deferred_act': 'deferred',
+    'verify': 'verify',
+}
+
+
+def qa_label(lang: str, key: str) -> str:
+    """A label of the report tables in the project's language, from the board's catalog (English when it has none)."""
+    text = QA_LABELS[key]
+    lang = str(lang or "en")
+    cat = Path(__file__).resolve().parents[1] / "shared" / "board" / "i18n" / f"{lang}.json"
+    if not cat.exists() and "-" not in lang:
+        found = sorted(cat.parent.glob(f"{lang}-*.json"))
+        cat = found[0] if found else cat
+    try:
+        return json.loads(cat.read_text(encoding="utf-8")).get("strings", {}).get(text, text)
+    except (OSError, json.JSONDecodeError):
+        return text
+
+
+EFFORT_ORDER = {"S": 0, "M": 1, "L": 2}
+
+
+def _qa_cell(v: object) -> str:
+    return str(v if v not in (None, "") else "-").replace("|", "\\|").replace("\n", " ")[:160]
+
+
+def _where(f: dict) -> str:
+    return f"{f.get('file') or '-'}" + (f":{f['line']}" if f.get("line") not in (None, "") else "")
+
+
+def pick_mediums(scores: dict, findings: list[dict], quality_block: set) -> list[str]:
+    """qa §4: a dimension below its minimum with no blocking finding gets fix tasks for its mediums, cheapest effort and
+    largest penalty first (a medium costs 8 points, 4 at low confidence), until its projected score clears the minimum."""
+    picked = []
+    for d, v in sorted((scores.get("dimensions") or {}).items()):
+        if v.get("ok", True) or v.get("incomplete"):
+            continue
+        mine = [f for f in findings if f.get("dimension") == d]
+        if any(str(f.get("severity")) in quality_block for f in mine):
+            continue
+        meds = [f for f in mine if f.get("severity") == "medium"]
+        meds.sort(key=lambda f: (EFFORT_ORDER.get(str(f.get("effort") or "M").upper()[:1], 1),
+                                 str(f.get("confidence") or "high") == "low", str(f.get("id"))))
+        projected = int(v.get("score", 0))
+        for f in meds:
+            if projected >= int(v.get("min", 0)):
+                break
+            picked.append(str(f["id"]))
+            projected += 4 if str(f.get("confidence") or "high") == "low" else 8
+    return picked
+
+
+def qa_tables(lang: str, m: str, n: int, scores: dict, cons: dict, fix_map: dict, plans: list[dict],
+              prev: list[dict] | None, legacy_issues: dict) -> str:
+    """The deterministic part of report.md (qa §3.5): the tables, from scores.json, findings.json, the ledger plans and the
+    fix tasks. The orchestrator writes only the opening, the decisions and the next step around them."""
+    L = {k: qa_label(lang, k) for k in QA_LABELS}
+    out = [f"## {L['score']}", "", f"| {L['dimension']} | {L['score_col']} | {L['min']} | {L['auditors']} | {L['blocking_col']} |",
+           "|---|---|---|---|---|"]
+    for d, v in sorted((scores.get("dimensions") or {}).items()):
+        c = v.get("counts") or {}
+        out.append(f"| {d} | {v.get('score')}{'' if v.get('ok', True) else ' ⚠'} | {v.get('min')} | {', '.join(v.get('auditors') or [])} | "
+                   f"{int(c.get('critical', 0)) + int(c.get('high', 0))} |")
+    out += ["", f"{L['overall']}: **{scores.get('overall')}** / {L['cutoff']} {scores.get('cutoff')} → **{str(scores.get('verdict')).upper()}**"]
+    for r in scores.get("reasons") or []:
+        out.append(f"- {r}")
+    if scores.get("delta"):
+        out += ["", L["delta"].format(n=n, **scores["delta"])]
+    if prev is not None:
+        prev_block = [f for f in prev if f.get("severity") in ("critical", "high")]
+        with_vb = [f for f in prev_block if f.get("verify_by")]
+        still = {str(f.get("id")): f for f in cons.get("findings") or [] if f.get("previous")}
+        partial = sum(1 for f in with_vb if still.get(str(f.get("id")), {}).get("partial"))
+        open_n = sum(1 for f in with_vb if str(f.get("id")) in still)
+        out += ["", L["verification"].format(with_vb=len(with_vb), prev=len(prev_block), closed=len(with_vb) - open_n,
+                                             open=open_n - partial, partial=partial)]
+    if plans or cons.get("carried"):
+        out += ["", f"## {L['reused']}", ""]
+        out += [f"- {L['reused_line'].format(d=p['prefix'].split(':', 1)[-1], review=p['review'], spot=p['spot'], reuse=p['reuse'])}" for p in plans]
+        if cons.get("carried"):
+            out.append(f"- {L['carried'].format(x=', '.join(cons['carried']))}")
+    block = [f for f in cons.get("findings") or [] if f.get("severity") in ("critical", "high")]
+    rest = [f for f in cons.get("findings") or [] if f.get("severity") not in ("critical", "high")]
+    out += ["", f"## {L['blocking']}", ""]
+    if block:
+        out += [f"| {L['id']} | {L['severity']} | {L['title']} | {L['where']} | {L['verify']} | {L['task']} |", "|---|---|---|---|---|---|"]
+        out += [f"| {f['id']} | {f.get('severity')} | {_qa_cell(f.get('title'))} | {_qa_cell(_where(f))} | {_qa_cell(f.get('verify_by'))} | "
+                f"{fix_map.get(str(f['id']), '-')} |" for f in block]
+    else:
+        out.append(L["none"])
+    if rest:
+        out += ["", f"## {L['nonblocking']}", "", f"| {L['id']} | {L['severity']} | {L['title']} | {L['where']} | {L['action']} |", "|---|---|---|---|---|"]
+        out += [f"| {f['id']} | {f.get('severity')} | {_qa_cell(f.get('title'))} | {_qa_cell(_where(f))} | "
+                f"{L['fix'].format(t=fix_map[str(f['id'])]) if str(f['id']) in fix_map else L['deferred_act']} |" for f in rest]
+    if cons.get("disputed"):
+        out += ["", f"## {L['contested']}", "", f"| {L['id']} | {L['severity']} | {L['title']} | {L['where']} | {L['challenger']} |", "|---|---|---|---|---|"]
+        out += [f"| {f['id']} | {f.get('severity')} | {_qa_cell(f.get('title'))} | {_qa_cell(_where(f))} | {_qa_cell(f.get('challenger'))} |"
+                for f in cons["disputed"]]
+    if cons.get("deferred"):
+        out += ["", f"## {L['deferred']}", "", f"| {L['id']} | {L['severity']} | {L['title']} | {L['where']} |", "|---|---|---|---|"]
+        out += [f"| {f['id']} | {f.get('severity')} | {_qa_cell(f.get('title'))} | {_qa_cell(_where(f))} |" for f in cons["deferred"]]
+    if scores.get("legacy"):
+        out += ["", f"## {L['legacy']}", "", f"| {L['severity']} | {L['title']} | {L['where']} | {L['issue']} |", "|---|---|---|---|"]
+        out += [f"| {f.get('severity')} | {_qa_cell(f.get('title'))} | {_qa_cell(_where(f))} | {legacy_issues.get(str(f.get('title')), '-')} |"
+                for f in scores["legacy"]]
+    return "\n".join(out) + "\n"
+
+
+def _sub(store: Store, fn, ns: argparse.Namespace) -> tuple[str, str | None]:
+    """Run another command of this script in-process: (its stdout, the failure message or None)."""
+    with contextlib.redirect_stdout(io.StringIO()) as buf, contextlib.redirect_stderr(io.StringIO()) as err:
+        try:
+            fn(store, ns)
+        except SystemExit as e:
+            if e.code not in (0, None):
+                return buf.getvalue(), (err.getvalue().strip() or str(e.code))
+    return buf.getvalue(), None
+
+
+def cmd_qa_close(store: Store, a: argparse.Namespace) -> None:
+    """Close one QA round of a milestone with no model involved (qa §3 and §4): check --fix every raw result, score,
+    consolidate, cleanup, record the auditors' facts (once each) and what each reviewed (the plans `ledger plan --save`
+    kept), register legacy and out-of-scope findings as issues (once each), stop for the challenges still owed, create
+    the fix tasks (blocking findings, plus the mediums that lift a dimension over its minimum) and write the report's
+    tables. Idempotent: run it again after re-running an auditor or recording the challenges. Exit 0 pass, 1 fail,
+    2 invalid results (fix them or pass --placeholder-invalid), 4 challenges owed, 5 an auditor must re-run (a spot
+    check found something)."""
+    store.load()
+    m, n = a.milestone, a.round
+    if m not in store.milestones():
+        fail(f"unknown milestone {m}")
+    qa = store.dev / "qa" / m
+    raw = qa / "raw"
+    files = sorted(raw.glob("*.json")) if raw.is_dir() else []
+    if not files:
+        fail(f"no auditor results in {raw}")
+    import dev_score as dsc  # noqa: E402 (lazy: only this command needs it)
+    sc = [sys.executable, "-I", str(Path(__file__).resolve().with_name("dev_score.py"))]
+    summary: dict = {"milestone": m, "round": n}
+
+    def done(code: int) -> None:
+        summary["exit"] = code
+        print(json.dumps(summary, indent=2, ensure_ascii=False) if a.json else "\n".join(qa_close_lines(summary)))
+        sys.exit(code)
+
+    chk = subprocess.run(sc + ["check", "--fix", "--json", *map(str, files)], capture_output=True, text=True)
+    try:
+        rep = json.loads(chk.stdout or "[]")
+    except json.JSONDecodeError:
+        fail(f"dev_score check failed: {chk.stderr.strip()[:300]}")
+    summary["warnings"] = [f"{Path(it['file']).name}: {w}" for it in rep for w in it.get("warnings") or []]
+    invalid = [it for it in rep if it.get("errors")]
+    if invalid and not a.placeholder_invalid:
+        summary["invalid"] = [{"file": Path(it["file"]).name, "errors": it["errors"]} for it in invalid]
+        done(2)
+    for it in invalid:  # the agent was asked once and still failed: the gate must not pass silently
+        p = Path(it["file"])
+        aud = re.sub(r"-\d+$", "", p.stem)
+        p.write_text(json.dumps({"auditor": aud, "verdict": "fail", "findings": [{
+            "id": "F-000", "severity": "high", "category": "operations", "title": "auditor produced no parsable result",
+            "evidence": "; ".join(it["errors"])[:300], "recommendation": f"re-run {aud}"}]}, indent=2) + "\n", encoding="utf-8")
+        summary.setdefault("placeholders", []).append(p.name)
+    prev_path = qa / f"findings-round-{n - 1}.json"
+    prev_args = ["--previous", str(prev_path)] if n >= 2 and prev_path.exists() else []
+    chal = challenges_path(store, m)
+    chal_args = ["--challenges", str(chal)] if chal.exists() else []
+    scr = subprocess.run(sc + ["score", "--scope", m, "--kind", "gate", "--root", str(store.root), "--round", str(n),
+                               "--out", str(qa / "scores.json"), "--json", *prev_args, *chal_args, *map(str, files)],
+                         capture_output=True, text=True, cwd=store.root)
+    try:
+        scores = json.loads(scr.stdout)
+    except json.JSONDecodeError:
+        fail(f"dev_score score failed: {(scr.stderr or scr.stdout).strip()[:300]}")
+    con = subprocess.run(sc + ["consolidate", "--scope", m, "--round", str(n), "--out-dir", str(qa), "--root", str(store.root),
+                               *prev_args, *chal_args, *map(str, files)], capture_output=True, text=True, cwd=store.root)
+    if con.returncode != 0:
+        fail(f"dev_score consolidate failed: {(con.stderr or con.stdout).strip()[:300]}")
+    cons = json.loads((qa / "findings.json").read_text(encoding="utf-8"))
+    summary.update({"verdict": scores.get("verdict"), "overall": scores.get("overall"), "cutoff": scores.get("cutoff"),
+                    "reasons": scores.get("reasons") or [], "exit_check": (scores.get("exit") or {}).get("result")})
+    _sub(store, cmd_cleanup, argparse.Namespace(dry_run=False))
+    # facts: each verified fact once (an identical text is already recorded)
+    store.load()
+    known = {str(f.get("text") or "").strip().lower() for f in facts(store).values()}
+    added, refused = [], 0
+    for p in files:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for fx in (data.get("facts") or [])[:5] if isinstance(data, dict) else []:
+            text = str((fx or {}).get("text") or "").strip() if isinstance(fx, dict) else ""
+            if not text or text.lower() in known:
+                continue
+            fl = fx.get("files") if isinstance(fx.get("files"), list) else []
+            outp, err = _sub(store, cmd_fact, argparse.Namespace(action="add", id=None, text=text, evidence=str(fx.get("evidence") or ""),
+                                                                files=",".join(map(str, fl)), acs=None, origin=f"qa/{m} R{n}",
+                                                                sha=None, by=None, all=False, json=False))
+            if err:
+                refused += 1
+            else:
+                added.append(outp.strip())
+                known.add(text.lower())
+    summary["facts"] = {"added": added, "refused": refused}
+    # ledger: what each auditor reviewed, from the plan `ledger plan --save` kept for its dimension
+    store.load()
+    plans, rerun = [], []
+    for pp in sorted((qa / "plans").glob("*.json")) if (qa / "plans").is_dir() else []:
+        try:
+            plan = json.loads(pp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        prefix = str(plan.get("prefix") or "")
+        dim = prefix.split(":", 1)[-1]
+        mine = [p for p in files if dsc.AUDITOR_DIMENSION.get(re.sub(r"-\d+$", "", p.stem)) == dim]
+        if not prefix.startswith("audit:") or not mine:
+            continue
+        units = {u: ins for u, ins in (plan.get("units") or {}).items()}
+        hits = {_norm_rel(store, r["file"]) for r in _finding_refs(store, [str(p) for p in mine])}
+        with_findings = {u for u, ins in units.items() if u in hits or hits & set(ins)}
+        spot_hits = sorted(set(plan.get("spot") or []) & with_findings)
+        if spot_hits:  # conventions.md §18 rule 4: the sample found something, so the reuse is not trusted this round
+            led.drop(store.dev, f"{prefix}:")
+            rerun.append({"dimension": dim, "auditors": sorted({re.sub(r"-\d+$", "", p.stem) for p in mine}), "spot": spot_hits})
+            continue
+        led.record(store.dev, store.root, prefix, units, plan.get("context") or [], plan.get("salt") or [], with_findings,
+                   None, plan.get("shared") or [])
+        plans.append({"prefix": prefix, "review": len(units), "spot": len(plan.get("spot") or []), "reuse": int(plan.get("reuse") or 0)})
+    summary["ledger"] = plans
+    if rerun:
+        summary["rerun"] = rerun
+        done(5)
+    # legacy and out-of-scope findings become issues, once each (an open qa issue with the same title covers it)
+    store.load()
+    open_titles = {str(i.get("title")): iid for iid, i in issues(store).items()
+                   if i.get("origin") == "qa" and i.get("status") not in ("done", "wontfix", "duplicate")}
+    legacy_issues, alerts = {}, []
+    for f in scores.get("legacy") or []:
+        title = str(f.get("title") or "pre-existing finding")[:120]
+        sev = str(f.get("severity") or "low")
+        security = f.get("dimension") == "security" and sev in ("critical", "high")
+        if security:
+            alerts.append(f"{f.get('id')} {title} ({_where(f)}): pre-existing {sev} security problem; tell the user now")
+        if title in open_titles:
+            legacy_issues[title] = open_titles[title]
+            continue
+        kind = "improvement" if f.get("dimension") in ("docs", "copy", "visual", "design", "dependencies") and not security else "bug"
+        ns = argparse.Namespace(type=kind, title=title, cls="standard" if security else "intangible", severity=sev, effort=None,
+                                affects=str(f.get("file") or ""), origin="qa", acceptance=None,
+                                note=f"{'out of scope' if f.get('reason') == 'out_of_scope' else 'legacy'}: qa/{m}/report.md",
+                                force=False, force_class=None)
+        outp, err = _sub(store, cmd_add_issue, ns)
+        if err:
+            ns.force_class = "pre-existing debt found by qa, not scored"
+            outp, err = _sub(store, cmd_add_issue, ns)
+        if not err:
+            iid = outp.strip().splitlines()[0] if outp.strip() else "-"
+            legacy_issues[title] = open_titles[title] = iid
+    summary["legacy_issues"] = sorted(set(legacy_issues.values()))
+    if alerts:
+        summary["alerts"] = alerts
+    # challenges owed: every new blocking finding is challenged before it becomes a fix task (conventions.md §7)
+    store.load()
+    q = quality_cfg(store)
+    block_on = set(q.get("block_on", ["critical", "high"]))
+    try:
+        challenged = set(json.loads(chal.read_text(encoding="utf-8"))) if chal.exists() else set()
+    except (OSError, json.JSONDecodeError):
+        challenged = set()
+    owed = [f["id"] for f in cons.get("findings") or [] if f.get("severity") in block_on and not f.get("previous")
+            and f["id"] not in challenged and f["id"] != "F-000" and not a.no_challenges]
+    if owed:
+        summary["challenge"] = owed
+        done(4)
+    picked = pick_mediums(scores, cons.get("findings") or [], block_on)
+    include = sorted(set(picked) | {x.strip() for x in (a.include or "").split(",") if x.strip()})
+    outp, err = _sub(store, cmd_fix_tasks, argparse.Namespace(src_file=str(qa / "findings.json"), milestone=m, source=None,
+                                                             include=",".join(include) or None, dry_run=False, json=True))
+    if err:
+        fail(f"fix-tasks failed: {err}")
+    fx = json.loads(outp.strip().splitlines()[-1]) if outp.strip() else {}
+    summary["fix_tasks"] = {"created": fx.get("created", []), "reopened": fx.get("reopened", []), "blocked": fx.get("blocked", []),
+                            "mediums_included": picked}
+    store.load()
+    src = f"qa/{m}/report.md#"
+    fix_map = {}
+    for tid, t in store.tasks().items():
+        s = str(t.get("source") or "")
+        if s.startswith(src) and t.get("status") != "dropped":
+            fix_map[s[len(src):].split("-r")[0]] = tid
+    prev = None
+    if prev_args:
+        try:
+            prev = json.loads(prev_path.read_text(encoding="utf-8")).get("findings") or []
+        except (OSError, json.JSONDecodeError):
+            prev = []
+    tables = qa_tables(store.state.get("language") or "en", m, n, scores, cons, fix_map, plans, prev, legacy_issues)
+    (qa / "report-tables.md").write_text(tables, encoding="utf-8")
+    summary["tables"] = str((qa / "report-tables.md").relative_to(store.root))
+    summary["blocking"] = [f"{f['id']} {f.get('severity')} {f.get('title')}" for f in cons.get("findings") or [] if f.get("severity") in block_on]
+    store.event("qa_close", scope=m, round=n, verdict=scores.get("verdict"), fix_tasks=len(fx.get("created", [])),
+                mediums=len(picked) or None, facts=len(added) or None, legacy=len(summary["legacy_issues"]) or None)
+    done(0 if scores.get("verdict") == "pass" else 1)
+
+
+def qa_close_lines(s: dict) -> list[str]:
+    out = [f"qa-close {s['milestone']} round {s['round']}: " + (f"{str(s.get('verdict')).upper()} {s.get('overall')}/{s.get('cutoff')}"
+                                                              if s.get("verdict") else "stopped")]
+    for it in s.get("invalid") or []:
+        out.append(f"invalid {it['file']}: " + "; ".join(it["errors"]) + " (send it back to the auditor once, then run again; "
+                   "--placeholder-invalid records a blocking placeholder)")
+    for w in s.get("warnings") or []:
+        out.append(f"warning {w}")
+    for r in s.get("reasons") or []:
+        out.append(f"  - {r}")
+    for r in s.get("rerun") or []:
+        out.append(f"rerun {', '.join(r['auditors'])}: a spot check found something in {', '.join(r['spot'][:5])}; its reuse was dropped, "
+                   "re-run it on all its files this round, then qa-close again")
+    if s.get("challenge"):
+        out.append(f"challenge first: {', '.join(s['challenge'])} (DS challenger, then challenge record; then qa-close again)")
+    for x in s.get("alerts") or []:
+        out.append(f"ALERT {x}")
+    if s.get("facts"):
+        out.append(f"facts: {len(s['facts']['added'])} added" + (f", {s['facts']['refused']} refused" if s["facts"]["refused"] else ""))
+    if s.get("legacy_issues"):
+        out.append(f"legacy issues: {', '.join(s['legacy_issues'])}")
+    ft = s.get("fix_tasks")
+    if ft:
+        out.append(f"fix tasks: created {', '.join(ft['created']) or 'none'}" + (f"; reopened {', '.join(ft['reopened'])}" if ft["reopened"] else "")
+                   + (f"; blocked {', '.join(ft['blocked'])}" if ft["blocked"] else "")
+                   + (f"; mediums included to clear a minimum: {', '.join(ft['mediums_included'])}" if ft["mediums_included"] else ""))
+    if s.get("tables"):
+        out.append(f"report tables: {s['tables']}")
+    return out
+
+
+COMMIT_TYPE = {"feature": "feat", "story": "feat", "bug": "fix", "hotfix": "fix", "documentation": "docs", "tests": "test"}
+
+
+def arch_check_commands(store: Store) -> list[tuple[str, str]]:
+    """Lint and type-check commands of architecture.md §8 (the first row of each kind), unquoted."""
+    arch = (store.dev / "architecture.md").read_text(encoding="utf-8", errors="replace") if (store.dev / "architecture.md").exists() else ""
+    found: dict[str, str] = {}
+    for k, v in _section_rows(arch, r"^## 8\b.*$"):
+        cmd = v.strip().strip("`").strip()
+        kind = "typecheck" if re.search(r"type", k, re.I) else ("lint" if re.search(r"lint", k, re.I) else None)
+        if kind and cmd and kind not in found and not re.fullmatch(r"(n/?a|none|-)", cmd, re.I):
+            found[kind] = cmd
+    return [(k, found[k]) for k in ("lint", "typecheck") if k in found]
+
+
+def cmd_land(store: Store, a: argparse.Namespace) -> None:
+    """Integrate one implementer's task with no model work (implement steps 3, 3a and 6): slot close, slot apply
+    (fence check, staged on the main checkout or the task's pipeline worktree), refuse edits to CHANGELOG.md and
+    README.md, run lint and type-check from architecture.md §8 and the affected tests given with --test, record the
+    report's facts, commit with autonomy.commit_style, `done` with the SHA, and remove the worktree. Run it again after
+    fixing what stopped it: every step it already did is skipped. Exit 1 apply refused, 3 a check failed, 6 a shared
+    file edited, 7 a check timed out (run it as a job), 8 the commit was refused (a hook)."""
+    store.load()
+    t = store.task(a.task)
+    if t.get("status") == "done":
+        fail(f"{a.task} is already done")
+    slots = {}
+    sd = store.dev / "run" / "slots"
+    for f in sorted(sd.glob("*.json")) if sd.exists() else []:
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if f.stem.isdigit() and rec.get("task") == a.task and not rec.get("removed_at"):
+            slots[int(f.stem)] = rec  # closed by an earlier run of land that stopped: still this task's
+    n = a.slot if a.slot is not None else (min(slots) if slots else None)
+    if n is None:
+        fail(f"no open slot for {a.task}: land integrates a delegated task (slot open {a.task} --worktree)")
+    steps: list[str] = []
+
+    def stop(code: int, msg: str, detail: str = "") -> None:
+        print("\n".join(steps + [msg] + ([detail] if detail else [])))
+        sys.exit(code)
+
+    out, err = _sub(store, cmd_slot, argparse.Namespace(action="close", n=n, remove=False, task=None, agent=None, allow=None,
+                                                         since=None, cwd=None, worktree=False))
+    out, err = _sub(store, cmd_slot, argparse.Namespace(action="apply", n=n, remove=False, task=None, agent=None, allow=None,
+                                                         since=None, cwd=None, worktree=False))
+    if err:
+        stop(1, f"land {a.task}: integration refused", out.strip())
+    steps.append(out.strip().splitlines()[-1] if out.strip() else f"slot {n}: applied")
+    store.load()
+    t = store.task(a.task)
+    target = task_target_dir(store, t)
+    staged = [x for x in (_gitc(target, "diff", "--cached", "--name-only").stdout or "").splitlines() if x.strip()]
+    shared = [x for x in staged if x in ("CHANGELOG.md", "README.md")]
+    if shared and not a.allow_shared:
+        stop(6, f"land {a.task}: the task edited {', '.join(shared)}; its entry belongs in changelog.d/{a.task}.md "
+                f"(setup notes in docs/setup.d/{a.task}.md). Move it in the worktree and run land again (--allow-shared when the task is about that file)")
+    checks = [] if a.no_checks else arch_check_commands(store) + ([("tests", a.test)] if a.test else [])
+    for kind, cmd in checks:
+        try:
+            r = subprocess.run(["sh", "-c", cmd], cwd=str(target), capture_output=True, text=True, timeout=a.timeout)
+        except subprocess.TimeoutExpired:
+            stop(7, f"land {a.task}: {kind} (`{cmd}`) passed {a.timeout}s: run it as a job (`dev_state.py job start`), then land --no-checks")
+        if r.returncode != 0:
+            tail = "\n".join(((r.stdout or "") + (r.stderr or "")).strip().splitlines()[-40:])
+            stop(3, f"land {a.task}: {kind} failed (`{cmd}`, exit {r.returncode}); fix it (in the worktree through the implementer, "
+                    "or here for a small fix) and run land again", tail)
+        steps.append(f"{kind}: ok")
+    if a.report:
+        try:
+            rep = json.loads(Path(a.report).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            fail(f"cannot read --report: {e}")
+        added = refused = 0
+        for fx in (rep.get("facts") or [])[:5] if isinstance(rep, dict) else []:
+            if not isinstance(fx, dict) or not fx.get("text"):
+                continue
+            _, ferr = _sub(store, cmd_fact, argparse.Namespace(action="add", id=None, text=str(fx["text"]), evidence=str(fx.get("evidence") or ""),
+                                                              files=",".join(map(str, fx.get("files") or [])), acs=",".join(map(str, fx.get("acs") or [])) or None,
+                                                              origin=a.task, sha=None, by=None, all=False, json=False))
+            added, refused = added + (ferr is None), refused + (ferr is not None)
+        for fc in (rep.get("facts_contradicted") or []) if isinstance(rep, dict) else []:
+            if isinstance(fc, dict) and fc.get("id"):
+                _sub(store, cmd_fact, argparse.Namespace(action="stale", id=str(fc["id"]), text=None, evidence=str(fc.get("evidence") or ""),
+                                                        files=None, acs=None, origin=None, sha=None, by=a.task, all=False, json=False))
+        steps.append(f"facts: {added} added" + (f", {refused} refused" if refused else ""))
+    store.load()
+    t = store.task(a.task)
+    if bool(store.state.get("autonomy", {}).get("commit_per_task", True)):
+        if target.resolve() == store.root.resolve():
+            _gitc(target, "add", "-u", "--", ".dev")
+        style = str(store.state.get("autonomy", {}).get("commit_style") or DEFAULT_COMMIT_STYLE)
+        ctype = a.type or COMMIT_TYPE.get(str(t.get("type") or ""), str(t.get("type") or "chore"))
+        subject = style.replace("{task}", a.task).replace("{type}", ctype).replace("{summary}", (a.summary or t["title"]).strip())
+        msg = ["-m", subject]
+        if a.body:
+            msg += ["-m", a.body]
+        if "{task}" not in style:
+            msg += ["-m", f"Refs: {a.task}"]
+        if not (_gitc(target, "diff", "--cached", "--name-only").stdout or "").strip():
+            stop(1, f"land {a.task}: nothing staged to commit")
+        r = _gitc(target, "commit", "-q", *msg, timeout=600)
+        if r.returncode != 0:
+            stop(8, f"land {a.task}: the commit was refused (a hook?); fix it and run land again", ((r.stdout or "") + (r.stderr or "")).strip()[-1500:])
+        sha = (_gitc(target, "rev-parse", "HEAD").stdout or "").strip()
+        steps.append(f"commit {sha[:7]} {subject}")
+        _, derr = _sub(store, cmd_done, argparse.Namespace(task=a.task, commit=sha, force=False))
+    else:
+        _, derr = _sub(store, cmd_done, argparse.Namespace(task=a.task, commit=None, force=False))
+    if derr:
+        stop(1, f"land {a.task}: done refused: {derr}")
+    steps.append(f"{a.task}: done")
+    out, err = _sub(store, cmd_slot, argparse.Namespace(action="close", n=n, remove=True, task=None, agent=None, allow=None,
+                                                         since=None, cwd=None, worktree=False))
+    steps.append(out.strip() or (f"slot {n}: worktree kept ({err})" if err else f"slot {n} closed"))
+    store.load()
+    due, why = verify_due(verify_status(store), False)
+    steps.append(("full suite due: " if due else "full suite not due: ") + why)
+    print("\n".join(steps))
+
+
+FINDING_BRIEF_KEYS = ("id", "severity", "file", "line", "evidence", "failure_scenario", "verify_by")
+
+
+def finding_record(f: dict) -> dict:
+    """What a fix task keeps of its finding, so the implementer starts from what the auditor already proved instead
+    of investigating again (brief prints it): where, the evidence, the failing scenario and how to prove the fix."""
+    out = {}
+    for k in FINDING_BRIEF_KEYS:
+        v = f.get(k)
+        if v in (None, "", []):
+            continue
+        out[k] = v if isinstance(v, int) and not isinstance(v, bool) else str(v).strip()[:600]
+    if not out.get("file") and isinstance(f.get("files"), list) and f["files"]:
+        out["file"] = ", ".join(str(x) for x in f["files"][:5])
+    return out
+
+
 def cmd_fix_tasks(store: Store, a: argparse.Namespace) -> None:
     """Create one fix task per blocking finding of a consolidated findings file (qa §4), deterministically and
     idempotently: a finding that already has a task with the same source anchor is skipped.
@@ -4151,6 +4737,9 @@ def cmd_fix_tasks(store: Store, a: argparse.Namespace) -> None:
                 continue
             t["returns"] = returns
             t.pop("done_at", None)
+            t["finding"] = finding_record(f)  # the latest round's evidence: what is still wrong now
+            if f.get("verify_by"):
+                t["test_notes"] = f"verify: {str(f['verify_by']).strip()}"
             if returns >= 2:
                 t["status"] = "blocked"
                 t["blocked_reason"] = (f"{f['id']} is still open after {returns} fixes (rounds_exhausted): keep fixing, "
@@ -4184,14 +4773,17 @@ def cmd_fix_tasks(store: Store, a: argparse.Namespace) -> None:
         if a.dry_run:
             created.append(f["id"])
             continue
+        verify_by = str(f.get("verify_by") or "").strip()
+        notes = f"verify: {verify_by}" if verify_by else f"regression test for {f['id']}"
         ns = argparse.Namespace(type="fix", milestone=a.milestone, milestone_title=None, title=str(f.get("title") or f["id"])[:80],
-                                deps=None, acceptance=acc, test_notes=f"regression test for {f['id']}", files=files,
+                                deps=None, acceptance=acc, test_notes=notes, files=files,
                                 source=anchor, issue=None, lane=None, force=False)
         with contextlib.redirect_stdout(io.StringIO()) as buf:
             cmd_add_task(store, ns)
         new_id = buf.getvalue().strip()
         if new_id in store.tasks():
             store.tasks()[new_id]["qa_round"] = round_n
+            store.tasks()[new_id]["finding"] = finding_record(f)
             if sev in ISSUE_SEVERITIES:
                 store.tasks()[new_id]["finding_severity"] = sev
             store.save()
@@ -5844,6 +6436,13 @@ def cmd_ledger(store: Store, a: argparse.Namespace) -> None:
         if act == "plan":
             res = led.plan(store.dev, store.root, a.prefix, units, context, salt, _csv(a.shared), spot, seed, no_cache)
             res.pop("fingerprints", None)
+            if getattr(a, "save", None):  # what `qa-close` records after the auditor returns (qa §2)
+                sv = Path(a.save) if Path(a.save).is_absolute() else store.root / a.save
+                sv.parent.mkdir(parents=True, exist_ok=True)
+                rev = {x["unit"] for x in res["review"]}
+                atomic_write(sv, json.dumps({"prefix": a.prefix, "units": {u: ins for u, ins in units.items() if u in rev},
+                                             "context": context, "salt": salt, "shared": _csv(a.shared), "spot": res["spot"],
+                                             "reuse": len(res["reuse"])}, indent=2, ensure_ascii=False) + "\n")
             store.event("ledger", scope=tel.scope_token(a.prefix), review=len(res["review"]), reuse=len(res["reuse"]),
                         spot=len(res["spot"]), no_cache=no_cache)
             out(res, f"{a.prefix}: review {len(res['review'])} · reuse {len(res['reuse'])} · spot {len(res['spot'])}"
@@ -5954,6 +6553,14 @@ def cmd_brief(store: Store, a: argparse.Namespace) -> None:
     out += ["", "Acceptance:"]
     out += [f"  - {x}" for x in t.get("acceptance") or ["(none listed: ask the orchestrator)"]]
     out += [f"Test notes: {t.get('test_notes') or '-'}", f"Files: {', '.join(t.get('files') or []) or '-'}"]
+    fnd = t.get("finding") if isinstance(t.get("finding"), dict) else None
+    if fnd:
+        where = f"{fnd.get('file') or '-'}" + (f":{fnd['line']}" if fnd.get("line") not in (None, "") else "")
+        out += ["", f"Finding {fnd.get('id') or '-'} ({fnd.get('severity') or '-'}) that this fix closes, as the auditor proved it "
+                "(start from it; do not investigate it again):", f"  - where: {where}"]
+        out += [f"  - {label}: {fnd[k]}" for k, label in (("evidence", "evidence"), ("failure_scenario", "failure scenario"),
+                                                         ("verify_by", "verify (run it before the fix: it must fail; after: it must pass)"))
+                if fnd.get(k)]
     if deps:
         out += ["Depends on (done): " + "; ".join(deps)]
     if t.get("contract"):
@@ -5981,10 +6588,38 @@ def cmd_brief(store: Store, a: argparse.Namespace) -> None:
     lessons = lesson_lines(store, "implementer")
     if lessons:
         out += ["", "Lessons for this role in this project (.dev/lessons/implementer.md):"] + [f"  - {x}" for x in lessons]
+    out += ["", f"Conventions you need (shared/conventions.md §{', §'.join(IMPLEMENTER_SECTIONS)}; do not read the whole file; "
+            "`dev_state.py conventions <N>` prints any other section a step of yours cites):", ""]
+    out += conventions_sections(IMPLEMENTER_SECTIONS)
     r = safe_route(store, a.task)
     if r:
         out += ["", risk.tier_line(r), router.route_line(r), implementer_line(r)]
     print("\n".join(out))
+
+
+IMPLEMENTER_SECTIONS = ("3", "6")  # identifiers and the autonomy rule; the language is on the brief's own line
+
+
+def conventions_sections(numbers) -> list[str]:
+    """The given sections of shared/conventions.md, whole (heading to the next `## N.` heading), in the order asked."""
+    path = Path(__file__).resolve().parents[1] / "shared" / "conventions.md"
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    heads = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^## (\d+)\. ", text)]
+    out = []
+    for n in numbers:
+        n = str(n).strip().lstrip("§").rstrip(".")
+        for i, (pos, num) in enumerate(heads):
+            if num == n:
+                end = heads[i + 1][0] if i + 1 < len(heads) else len(text)
+                out.append(text[pos:end].rstrip())
+                break
+        else:
+            out.append(f"## {n}. (no such section in conventions.md)")
+    return out
+
+
+def cmd_conventions(store: Store, a: argparse.Namespace) -> None:
+    print("\n\n".join(conventions_sections(a.sections)))
 
 
 def implementer_line(r: dict) -> str:
@@ -9040,6 +9675,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("kind", nargs="?"); s.add_argument("--count", type=int, default=1); s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("brief"); s.set_defaults(fn=cmd_brief); s.add_argument("task")
+    s = sub.add_parser("conventions"); s.set_defaults(fn=cmd_conventions); s.add_argument("sections", nargs="+")
     s = sub.add_parser("tier"); s.set_defaults(fn=cmd_tier); s.add_argument("task"); s.add_argument("--json", action="store_true")
     s = sub.add_parser("set-risk"); s.set_defaults(fn=cmd_set_risk); s.add_argument("task"); add_risk_flags(s, tier=True)
     s = sub.add_parser("risk-profile"); s.set_defaults(fn=cmd_risk_profile); s.add_argument("milestone")
@@ -9115,6 +9751,20 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("action", choices=["status", "confirm", "adjust", "summary"]); s.add_argument("target")
     s.add_argument("--feedback"); s.add_argument("--text"); s.add_argument("--by")
 
+    s = sub.add_parser("selfcheck"); s.set_defaults(fn=cmd_selfcheck); s.add_argument("task"); s.add_argument("--cwd")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("land"); s.set_defaults(fn=cmd_land); s.add_argument("task"); s.add_argument("--slot", type=int)
+    s.add_argument("--summary", help="commit summary (default: the task title)"); s.add_argument("--type", help="commit type (default from the task type)")
+    s.add_argument("--body", help="commit body: what, ACs, how verified"); s.add_argument("--test", help="the task's affected tests")
+    s.add_argument("--report", help="the implementer's report (JSON file): its facts are recorded")
+    s.add_argument("--timeout", type=int, default=300, help="seconds per check (default 300)")
+    s.add_argument("--no-checks", action="store_true", help="the checks already ran (as a job)")
+    s.add_argument("--allow-shared", action="store_true", help="the task is about CHANGELOG.md or README.md itself")
+    s = sub.add_parser("qa-close"); s.set_defaults(fn=cmd_qa_close); s.add_argument("milestone")
+    s.add_argument("--round", type=int, required=True); s.add_argument("--include", help="more finding ids to turn into fix tasks")
+    s.add_argument("--placeholder-invalid", action="store_true", help="record a blocking placeholder for a result still invalid")
+    s.add_argument("--no-challenges", action="store_true", help="do not stop for challenges (rounds of a release fixes milestone)")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("fix-tasks"); s.set_defaults(fn=cmd_fix_tasks)
     s.add_argument("--from", dest="src_file", required=True); s.add_argument("--milestone", required=True)
     s.add_argument("--source"); s.add_argument("--include", help="comma-separated non-blocking finding ids to include")
@@ -9163,6 +9813,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--shared"); s.add_argument("--findings-from"); s.add_argument("--result"); s.add_argument("--ref")
     s.add_argument("--note"); s.add_argument("--spot-pct", type=float); s.add_argument("--seed")
     s.add_argument("--no-cache", action="store_true"); s.add_argument("--json", action="store_true")
+    s.add_argument("--save", help="plan: keep the plan in this file, for qa-close to record after the auditor returns")
     s = sub.add_parser("tests"); s.set_defaults(fn=cmd_tests)
     s.add_argument("action", choices=["record", "lookup"]); s.add_argument("--kind", default="all")
     s.add_argument("--sha"); s.add_argument("--command"); s.add_argument("--passed", type=int); s.add_argument("--failed", type=int)

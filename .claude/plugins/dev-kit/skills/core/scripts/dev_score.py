@@ -13,7 +13,8 @@ findings or with changed files in their dimension; the others keep their result 
 
 check validates auditor files against the output contract and normalises the common drift (previous[].status ->
 state, severity and state synonyms, missing or repeated ids, missing auditor taken from the file name, a JSON
-block wrapped in prose). --fix writes the normalised file back. Exit 1 lists what the agent must correct.
+block wrapped in prose, a verify_by over 300 characters). --fix writes the normalised file back. Exit 1 lists what
+the agent must correct; `?` lines are warnings that keep the file valid (a medium or worse finding without verify_by).
 
 Each input file is one auditor result following shared/prompts/auditor-output-contract.md.
 
@@ -142,6 +143,23 @@ def auditor_from_name(path: Path | None) -> str | None:
     return stem if stem in AUDITOR_DIMENSION else None
 
 
+VERIFY_BY_MAX = 300  # how to prove the fix (auditor-output-contract.md): one command or a few file:line steps
+VERIFY_BY_FROM = ("critical", "high", "medium")  # severities whose findings must carry verify_by (a warning, not an error)
+
+
+def contract_warnings(data: object) -> list[str]:
+    """What a valid result should still improve: a finding of medium or worse without `verify_by` (the fix task and
+    the next round then have to find out again how to prove the fix). Never an error, so older results stay valid."""
+    if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
+        return []
+    out = []
+    for i, f in enumerate(data["findings"]):
+        if isinstance(f, dict) and severity(f) in VERIFY_BY_FROM and not str(f.get("verify_by") or "").strip():
+            out.append(f"findings[{i}] {f.get('id') or ''} ({severity(f)}) has no verify_by: add the command or the "
+                       f"file:line steps that fail now and pass once it is fixed")
+    return out
+
+
 def normalize(data: object, path: Path | None = None) -> tuple[dict | None, list[str], list[str]]:
     """Normalise one auditor result in place. Returns (data, changes, errors); errors are contract violations the
     agent must fix (no findings list, unknown auditor or severity)."""
@@ -183,6 +201,13 @@ def normalize(data: object, path: Path | None = None) -> tuple[dict | None, list
             changes.append(f"findings[{i}] id '{fid or '-'}' -> '{new}'")
             f["id"] = fid = new
         seen.add(fid)
+        vb = f.get("verify_by")
+        if vb is not None and not isinstance(vb, str):
+            f["verify_by"] = vb = " ; ".join(str(x) for x in vb) if isinstance(vb, list) else str(vb)
+            changes.append(f"findings[{i}] verify_by made a string")
+        if isinstance(vb, str) and len(vb.strip()) > VERIFY_BY_MAX:
+            f["verify_by"] = vb.strip()[:VERIFY_BY_MAX - 1].rstrip() + "…"
+            changes.append(f"findings[{i}] verify_by cut to {VERIFY_BY_MAX} characters")
         if isinstance(f.get("confidence"), str) and f["confidence"].strip().lower() not in ("high", "low"):
             f["confidence"] = "low" if f["confidence"].strip().lower() in ("medium", "med", "unverified", "inferred") else "high"
             changes.append(f"findings[{i}] confidence normalised to '{f['confidence']}'")
@@ -578,7 +603,7 @@ def render(res: dict) -> str:
 
 PUBLIC_KEYS = ("id", "severity", "category", "title", "file", "files", "line", "evidence", "failure_scenario",
                "recommendation", "acceptance_ref", "task_ref", "effort", "confidence", "partial", "in_change",
-               "contradicts", "severity_reported", "challenged", "challenge_evidence", "challenger")
+               "contradicts", "severity_reported", "challenged", "challenge_evidence", "challenger", "verify_by")
 
 
 def _public(f: dict) -> dict:
@@ -774,7 +799,7 @@ def cmd_check(a: argparse.Namespace) -> int:
     bad = 0
     for x in a.inputs:
         path = Path(x)
-        item = {"file": str(path), "changes": [], "errors": []}
+        item = {"file": str(path), "changes": [], "errors": [], "warnings": []}
         try:
             data, wrapped = read_result(path)
         except OSError as e:
@@ -789,6 +814,8 @@ def cmd_check(a: argparse.Namespace) -> int:
             data, ch, er = normalize(data, path)
             item["changes"] += ch
             item["errors"] += er
+            if not er:
+                item["warnings"] += contract_warnings(data)
             if a.fix and data is not None and item["changes"]:
                 data.setdefault("_normalized", []).extend(item["changes"])
                 path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -805,6 +832,8 @@ def cmd_check(a: argparse.Namespace) -> int:
                 print(f"  ! {e}")
             for ch in it["changes"]:
                 print(f"  ~ {ch}")
+            for w in it["warnings"]:
+                print(f"  ? {w}")
     return 1 if bad else 0
 
 
