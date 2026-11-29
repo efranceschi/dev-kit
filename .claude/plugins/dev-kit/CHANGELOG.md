@@ -2,6 +2,14 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.30.0 — 2026-11-29
+
+Eduardo approved two of the proposals to finish a milestone sooner with the same quality. Until now `implement --parallel` waited for the whole batch before it started the next one, so one slow task held the free slots. It also picked tasks in plan order, so the chain that decides when the milestone ends could wait behind side work.
+
+### Changed
+- **Rolling pool.** `implement --parallel N` keeps N implementers running: each time a task lands (or is blocked), it refills that slot at once with `next --batch <free slots>`, without waiting for the others. `next --batch` now never picks a task that shares a file with a task in progress, and counts a running task that touches a serialising file. Its JSON lists the tasks in progress (`running`). A hotfix still runs alone: it waits for the running tasks to land. The full suite's `per_batch` cadence counts landed tasks, and the pool draining is the boundary.
+- **Critical path first.** Among the ready tasks, after the cool-down lane and the fix tasks, `next --batch` puts first the task with the longest chain of unfinished tasks waiting on it (`critical_tail` in its JSON), then plan order. `next` without `--batch` keeps the plan order.
+
 ## 3.29.0 — 2026-11-29
 
 Eduardo approved moving the rest of a QA round's preparation into code, and noticed many long commands made up on the spot as scripts. The kit never asks for them: the model improvises one when a kit command does not give it the result ready, mostly to pull one field out of a kit command's JSON, to build a JSON file by hand (the baseline, the hard floor) or to measure something. This version gives each of those a command and starts measuring which improvised scripts still recur.

@@ -2156,25 +2156,62 @@ SERIAL_FILES = re.compile(r"(^|/)(package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lo
                           r"index\.(t|j)sx?|routes?\.(t|j)sx?|urls\.py|CHANGELOG\.md|README\.md)$|(^|/)(migrations?|alembic)/")
 
 
+def critical_tail(tasks: dict) -> dict[str, int]:
+    """For each unfinished task, the length of the longest chain of unfinished tasks that waits on it (itself
+    included): the task that unblocks the longest chain goes first, so a milestone's critical path never waits
+    for side work (implement --parallel)."""
+    live = {k: v for k, v in tasks.items() if v.get("status") not in FINISHED}
+    dependents: dict[str, list[str]] = {}
+    for k, v in live.items():
+        for d in v.get("deps") or []:
+            if d in live:
+                dependents.setdefault(d, []).append(k)
+    memo: dict[str, int] = {}
+
+    def tail(t: str, seen: frozenset) -> int:
+        if t in memo:
+            return memo[t]
+        best = max((tail(c, seen | {t}) for c in dependents.get(t, []) if c not in seen), default=0)
+        memo[t] = best + 1
+        return memo[t]
+
+    return {k: tail(k, frozenset()) for k in live}
+
+
+def _is_serial(t: dict) -> bool:
+    fs = t.get("files") or []
+    return (not fs) or bool(t.get("shared")) or any(SERIAL_FILES.search(f) for f in fs)
+
+
 def pick_batch(store: Store, milestone: str | None, n: int) -> tuple[list[str], str]:
-    """Up to n ready tasks that can run in parallel: no shared files between them, at most one that touches a
-    serialising file (SERIAL_FILES, or `shared` in the plan) or lists no files, hotfixes alone."""
+    """Up to n ready tasks that can run in parallel: no shared files between them or with a task already running
+    (a rolling pool refills free slots while others run), at most one that touches a serialising file (SERIAL_FILES,
+    or `shared` in the plan) or lists no files, counting the running ones, hotfixes alone. Among the ready ones: the
+    cool-down lane, then fix tasks, then the task with the longest chain waiting on it (critical path first), then
+    plan order."""
     first, why = pick_next(store, milestone)
     if first is None:
         return [], why
     ts = store.tasks()
     t0 = ts[first]
-    if t0.get("lane") == "hotfix" or n <= 1:
-        return [first], ""
     m = t0["milestone"]
+    running = [k for k, v in ts.items() if v.get("status") == "in_progress"]
+    files = {f for k in running for f in ts[k].get("files") or []}
+    serial_used = any(_is_serial(ts[k]) for k in running)
+    if t0.get("lane") == "hotfix":
+        return ([first], "") if not running else ([], f"hotfix {first} runs alone: wait for {', '.join(running)} to land")
     ahead = ahead_branch(store, m) if not store.gate_open_for(m)[0] else None
     ready = [t for t, v in ts.items() if v["milestone"] == m and v["status"] == "todo" and v.get("lane") != "hotfix"
              and all(ts.get(d, {}).get("status") == "done" for d in v["deps"]) and (not ahead or ahead_ok(store, t, ahead))]
-    ready.sort(key=lambda t: (t != first, 0 if ts[t].get("lane") == "cooldown" else 1, 0 if ts[t]["type"] == "fix" else 1, plan_order(ts, t)))
-    chosen, files, serial_used = [], set(), False
+    tail = critical_tail(ts)
+    ready.sort(key=lambda t: (0 if ts[t].get("lane") == "cooldown" else 1, 0 if ts[t]["type"] == "fix" else 1, -tail.get(t, 1),
+                              plan_order(ts, t)))
+    if n <= 1 and not running:
+        return ready[:1], ""
+    chosen = []
     for t in ready:
         fs = set(ts[t].get("files") or [])
-        serial = (not fs) or bool(ts[t].get("shared")) or any(SERIAL_FILES.search(f) for f in fs)
+        serial = _is_serial(ts[t])
         if fs & files or (serial and serial_used):
             continue
         chosen.append(t)
@@ -2182,6 +2219,8 @@ def pick_batch(store: Store, milestone: str | None, n: int) -> tuple[list[str], 
         serial_used = serial_used or serial
         if len(chosen) >= n:
             break
+    if not chosen:
+        return [], f"the ready tasks share files with the running ones ({', '.join(running)}): wait for one to land"
     return chosen, ""
 
 
@@ -2213,7 +2252,10 @@ def cmd_next(store: Store, a: argparse.Namespace) -> None:
         if a.json:
             m0 = store.tasks()[batch[0]]["milestone"]
             ah = None if store.gate_open_for(m0)[0] else ahead_branch(store, m0)
-            print(json.dumps({"tasks": [{"task": t, **store.tasks()[t]} for t in batch], "batch_size": a.batch, **({"maybe_false_deps": maybe} if maybe else {}),
+            tail = critical_tail(store.tasks())
+            running = [k for k, v in store.tasks().items() if v.get("status") == "in_progress"]
+            print(json.dumps({"tasks": [{"task": t, **store.tasks()[t], "critical_tail": tail.get(t, 1)} for t in batch],
+                              "batch_size": a.batch, "running": running, **({"maybe_false_deps": maybe} if maybe else {}),
                               **({"branch": ah["branch"], "ahead_of": ah["waits_for"]} if ah else {})}, ensure_ascii=False))
         else:
             for t in batch:
