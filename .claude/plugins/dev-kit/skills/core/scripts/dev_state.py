@@ -361,9 +361,10 @@ PAUSE_ACTIONS = {
     "blocked_env": ("ask", "park"),
     "production_deploy": ("ask", "preauthorize", "park"),
     "ci_timeout": ("ask", "park"),
+    "maintenance_open": ("ask", "preauthorize", "park"),
 }
 LIMIT_KEYS = {"paid_services": "max_monthly", "delete_data": "environments", "public_exposure": "targets",
-              "production_deploy": "targets"}
+              "production_deploy": "targets", "maintenance_open": "severities"}
 PROD_NAMES = {"prod", "production", "prd", "live"}
 ON_PARK = ("stop_when_idle", "stop_first")
 TASK_CHECKS = ("ui", "all", "off")
@@ -380,6 +381,7 @@ UNATTENDED_PAUSE_POLICY = {
     "blocked_env": {"action": "park"},
     "production_deploy": {"action": "park"},
     "ci_timeout": {"action": "park"},
+    "maintenance_open": {"action": "park"},
 }
 
 # Presence (conventions.md §10): how much of a run the user follows, separate from the level (which decides the
@@ -558,6 +560,10 @@ def check_pause_policy(pp: object) -> None:
                          '(an explicit choice: no monthly cap, still recorded as an ADR per service)')
             if point == "delete_data" and any(str(e).lower() in PROD_NAMES for e in limit[key]):
                 fail("pause_policy.delete_data can never be preauthorized for production")
+            if point == "maintenance_open" and (not isinstance(limit[key], list)
+                                                or any(x not in ("low", "medium") for x in limit[key])):
+                fail('pause_policy.maintenance_open limit.severities is a list of "low" and "medium" (a high or '
+                     'critical issue goes through the hotfix lane, never a cycle opened alone)')
 
 
 def pause_action(state: dict, point: str) -> str:
@@ -2006,6 +2012,12 @@ def sync_plan_text(store: Store, text: str) -> tuple[dict, tuple[int, int, int],
         if t["milestone"] not in store.milestones():
             problems.append(f"{tid}: milestone {t['milestone']} not declared")
         problems += risk.check_risk_fields(tid, t)
+        fs = [str(f) for f in t.get("files") or []]
+        import dev_fence  # noqa: PLC0415 - only for its test-path pattern
+        if fs and t.get("acceptance") and t.get("status") == "todo" and t.get("type") in ("feature", "fix") \
+                and not any(dev_fence.TEST_PATH.search(f) for f in fs):
+            problems.append(f"{tid}: no test file in files: list the test that proves its ACs (e.g. tests/test_x.py); the "
+                            "fence lets the implementer write only listed tests and tests named after a listed file")
     problems += flag_problems(store)
     return tasks, (added_m, added_t, updated_t), rel_problems + exit_problems + problems + size_problems(store, milestones)
 
@@ -3304,8 +3316,8 @@ def cmd_qa_watch(store: Store, a: argparse.Namespace) -> None:
     waiting up to S seconds (at most 540) while any is still working and none stalled. --settle writes the result of
     each stalled one, and of one that ended without a file, as incomplete (conventions.md §17)."""
     store.load()
-    if a.milestone not in store.milestones():
-        fail(f"unknown milestone {a.milestone}")
+    if a.milestone not in store.milestones() and a.milestone != "release":
+        fail(f"unknown milestone {a.milestone} (or `release` for the release audit)")
     since = None
     if a.since:
         since = time.time() - (_iso_age(a.since) or 0.0)
@@ -3692,6 +3704,23 @@ def slot_path(store: Store, n: int) -> Path:
     return store.dev / "run" / "slots" / f"{n}.json"
 
 
+def close_auditor_slots(store: Store) -> list[int]:
+    """Slots opened for auditors (no task) stay open after their round unless something closes them (3.33.0: the
+    hello-world gate left five). qa-close closes them; an auditor needs no open slot (its `Slot:` binds the watchdog)."""
+    closed = []
+    folder = store.dev / "run" / "slots"
+    for f in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        rec = _read_json(f)
+        if rec and not rec.get("closed_at") and not rec.get("task") and rec.get("agent") in AUDITOR_AGENTS:
+            rec["closed_at"] = now()
+            store.stage(f, json.dumps(rec, indent=2) + "\n")
+            if f.stem.isdigit():
+                closed.append(int(f.stem))
+    if closed:
+        store.log(f"auditor slots closed: {', '.join(map(str, closed))}")
+    return closed
+
+
 def _gitc(cwd: Path, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=timeout)
@@ -3948,6 +3977,19 @@ def cmd_slot(store: Store, a: argparse.Namespace) -> None:
     default the worktree's base) that fall outside the fence; exit 1 when there is one. apply N: check, then apply the
     worktree's changes to the main checkout (or the task's pipeline worktree) with git apply --3way."""
     store.load()
+    if a.action == "list":
+        folder = store.dev / "run" / "slots"
+        rows = [r for r in (_read_json(f) for f in sorted(folder.glob("*.json"), key=lambda p: int(p.stem) if p.stem.isdigit() else 0))
+                if r] if folder.is_dir() else []
+        rows = [r for r in rows if not r.get("closed_at")]
+        if not rows:
+            print("no open slot")
+        for r in rows:
+            print(f"slot {r.get('slot')}: {r.get('task') or r.get('agent') or '-'} since {r.get('opened_at')}"
+                  + (f" in {r['worktree']}" if r.get("worktree") else ""))
+        return
+    if a.n is None:
+        fail(f"slot {a.action} needs the slot number")
     path = slot_path(store, a.n)
     if a.action == "open":
         files: list[str] = []
@@ -4378,7 +4420,7 @@ def cmd_add_task(store: Store, a: argparse.Namespace) -> None:
     t = {
         "title": a.title, "milestone": a.milestone, "type": a.type, "status": "todo", "deps": deps,
         "acceptance": a.acceptance or [], "test_notes": a.test_notes or "",
-        "files": [f.strip() for f in (a.files or "").split(",") if f.strip()],
+        "files": [f.strip() for f in (a.files or "").split(",") if f.strip()] or list((issue or {}).get("files") or []),
         "commit": None, "blocked_reason": None, "source": (f"issue:{a.issue}" if issue is not None else a.source),
         "started_at": None, "done_at": None,
     }
@@ -4625,6 +4667,7 @@ def cmd_qa_close(store: Store, a: argparse.Namespace) -> None:
     summary.update({"verdict": scores.get("verdict"), "overall": scores.get("overall"), "cutoff": scores.get("cutoff"),
                     "reasons": scores.get("reasons") or [], "exit_check": (scores.get("exit") or {}).get("result")})
     _sub(store, cmd_cleanup, argparse.Namespace(dry_run=False))
+    close_auditor_slots(store)
     # facts: each verified fact once (an identical text is already recorded)
     store.load()
     known = {str(f.get("text") or "").strip().lower() for f in facts(store).values()}
@@ -5266,6 +5309,26 @@ def dimension_files(agent: str, changed: list[str]) -> list[str]:
 DOC_ONLY_RE = re.compile(r"(^|/)(README|CHANGELOG|LICENSE|CONTRIBUTING|NOTICE)(\.[\w.]+)?$|^(docs|changelog\.d)/|\.(md|txt|rst)$", re.I)
 
 
+def docs_review_current(store: Store) -> str | None:
+    """Why the release audit can skip docs-reviewer: `review docs` passed after the last commit that changed a doc
+    (README, CHANGELOG, docs/, *.md outside .dev/) and no doc is changed in the working tree. None otherwise."""
+    r = (store.state.get("reviews") or {}).get("docs") or {}
+    if r.get("verdict") != "pass" or not r.get("at"):
+        return None
+    files = [f for f in (_git(store, "ls-files", "--", ".", ":(exclude).dev") or "").split() if DOC_ONLY_RE.search(f)]
+    if not files:
+        return None
+    if (_git(store, "status", "--porcelain", "--", *files) or "").strip():
+        return None
+    last = _git(store, "log", "-1", "--format=%cI", "--", *files)
+    try:
+        if not last or datetime.fromisoformat(last) > datetime.fromisoformat(str(r["at"]).replace("Z", "+00:00")):
+            return None
+    except ValueError:
+        return None
+    return f"review docs passed at {r['at']} ({r.get('score')}) on the docs as they are now"
+
+
 def release_gate_reuse(store: Store, rel_ms: list[str], head: str) -> dict[str, tuple[str, str]]:
     """The release audit reuses the gate (3.32.0) only when it would read the very code the gate read: the release holds
     one milestone, the gate's last round audited a commit with every change since in docs only (README, CHANGELOG,
@@ -5340,6 +5403,10 @@ def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
         has_db = qaprep.has_db(store.root, tracked)
         sel = [{"agent": x, "why": "release audit"} for x in qaprep.RELEASE_AUDITORS if x != "data-reviewer" or has_db]
         skipped = [] if has_db else [{"agent": "data-reviewer", "why": "no database"}]
+        dv = docs_review_current(store)
+        if dv:  # `review docs` already read these very docs (3.33.0: they were reviewed twice on one commit)
+            sel = [x for x in sel if x["agent"] != "docs-reviewer"]
+            skipped.append({"agent": "docs-reviewer", "why": dv})
     else:
         try:
             sel, skipped = qaprep.select(changed, first_new=first_new, brownfield=bool(bf), has_db=qaprep.has_db(store.root, tracked),
@@ -5542,9 +5609,10 @@ def cmd_qa_baseline(store: Store, a: argparse.Namespace) -> None:
     as an ops finding). Writes .dev/qa/<M>/baseline.json. Exit 0 written, 3 the suite must run first."""
     store.load()
     m = a.milestone
-    ms = store.milestones().get(m)
+    # the release audit has its baseline too (release §4: audit-brief release points the auditors to it, 3.33.0)
+    ms = {} if m == "release" else store.milestones().get(m)
     if ms is None:
-        fail(f"unknown milestone {m}")
+        fail(f"unknown milestone {m} (or `release` for the release audit)")
     sha = _git(store, "rev-parse", "HEAD")
     if not sha:
         fail("qa-baseline needs a git repository with at least one commit")
@@ -5584,7 +5652,8 @@ def cmd_qa_baseline(store: Store, a: argparse.Namespace) -> None:
     e2e = qaprep.arch_command(store.root, "e2e")
     for t in ec.get("e2e") or []:
         if e2e:
-            runs["e2e"].append({**qaprep.run(f"{e2e} {shlex.quote(t)}", store.root, a.timeout), "test": t})
+            # a §8 e2e command that already names the test is run as it is, never with the test twice (3.33.0)
+            runs["e2e"].append({**qaprep.run(e2e if t in e2e.split() else f"{e2e} {shlex.quote(t)}", store.root, a.timeout), "test": t})
         else:
             runs["e2e"].append({"test": t, "status": "not_run", "reason": "no e2e command in architecture.md §8"})
     if ec:
@@ -6347,6 +6416,10 @@ def cmd_event(store: Store, a: argparse.Namespace) -> None:
         return
     store.load()
     fields = _parse_set(a.set)
+    if a.type == "skill_end":  # the words a run reaches for first mean its status (3.33.0)
+        for alias in ("result", "outcome", "state"):
+            if alias in fields and "status" not in fields:
+                fields["status"] = fields.pop(alias)
     if a.json:
         try:
             extra = json.loads(a.json)
@@ -7483,8 +7556,11 @@ def cmd_arch_verify(store: Store, a: argparse.Namespace) -> None:
         if mod:
             r = subprocess.run([exe, "-c", f"import importlib.util,sys;sys.exit(0 if importlib.util.find_spec({mod!r}) else 1)"],
                                capture_output=True, text=True, timeout=30)
-            if r.returncode != 0 and not (store.root / mod.replace(".", "/")).exists() and \
-                    not any(f.startswith(mod.split(".")[0] + "/") or f == mod.split(".")[0] for f in planned):
+            top = mod.split(".")[0]
+            # the module is the project's own when it exists or a task plans it, in a flat or a src/ layout (3.33.0)
+            own = any((store.root / pre / mod.replace(".", "/")).exists() for pre in ("", "src", "lib")) or any(
+                re.match(rf"(?:(?:src|lib)/)?{re.escape(top)}(?:/|\.py$|$)", f.lstrip("./")) for f in planned)
+            if r.returncode != 0 and not own:
                 problems.append(f"{purpose}: python module `{mod}` is not installed for `{exe}`")
                 continue
         checked.append(purpose)
@@ -8065,7 +8141,7 @@ def cmd_add_issue(store: Store, a: argparse.Namespace) -> None:
         "title": a.title, "type": a.type, "class": a.cls, "severity": a.severity, "effort": a.effort,
         "status": "open", "affects": [x.strip() for x in (a.affects or "").split(",") if x.strip()],
         "acceptance": a.acceptance or [], "origin": a.origin, "tasks": [], "scheduled_in": None,
-        "duplicate_of": None, "created_at": now(), "closed_at": None, "note": a.note,
+        "duplicate_of": None, "created_at": now(), "closed_at": None, "note": a.note, "files": _csv(getattr(a, "files", None)),
         "closed_milestones_at_creation": closed_count(store),
         **({"class_reason": a.force_class} if a.force_class else {}),
     }
@@ -8086,10 +8162,16 @@ def cmd_issue(store: Store, a: argparse.Namespace) -> None:
     if a.cls is not None or a.severity is not None:
         check_issue_class(a.cls or i.get("class"), a.severity or i.get("severity"), a.force_class or i.get("class_reason"))
     changed = []
-    for key, val in (("class", a.cls), ("severity", a.severity), ("effort", a.effort), ("note", a.note)):
+    for key, val in (("class", a.cls), ("severity", a.severity), ("effort", a.effort)):
         if val is not None:
             i[key] = val
             changed.append(key)
+    if a.note is not None:  # notes add up (reproduced, then a link); --note "" clears them (3.33.0)
+        i["note"] = f"{i['note']} · {a.note}" if a.note and i.get("note") and a.note not in i["note"] else (a.note or None)
+        changed.append("note")
+    if getattr(a, "files", None) is not None:
+        i["files"] = _csv(a.files)
+        changed.append("files")
     if a.duplicate_of:
         if a.duplicate_of not in issues(store) or a.duplicate_of == a.id:
             fail(f"unknown issue {a.duplicate_of}")
@@ -8139,7 +8221,7 @@ def task_for_issue(store: Store, iid: str, milestone: str, lane: str | None) -> 
     notes = f"start with a failing regression test that reproduces {iid}" if i["type"] == "bug" else f"cover the change with tests; see {iid}"
     tid = store.new_task_id()
     t = {"title": i["title"], "milestone": milestone, "type": ttype, "status": "todo", "deps": [], "acceptance": acc,
-         "test_notes": notes, "files": [], "commit": None, "blocked_reason": None, "source": f"issue:{iid}",
+         "test_notes": notes, "files": list(i.get("files") or []), "commit": None, "blocked_reason": None, "source": f"issue:{iid}",
          "started_at": None, "done_at": None}
     if lane:
         t["lane"] = lane
@@ -8444,7 +8526,24 @@ def artifact_paths(store: Store, name: str) -> list[Path]:
 _DEP_LINE = re.compile(r"^-\s+(deps|dep_reasons):")
 
 
-def artifact_hash(store: Store, name: str) -> str | None:
+def _without_risk(body: list[str]) -> list[str]:
+    """A plan without its risk fields (risk, complexity, uncertainty, risk_reasons and its sub-items, opportunity, tier):
+    `set-risk` changes how a task is routed, not its scope, so it keeps the plan review valid (3.33.0)."""
+    out, skip = [], False
+    for ln in body:
+        m = FIELD_RE.match(ln)
+        if m:
+            skip = m.group(1) in risk.RISK_FIELDS
+        elif skip and not re.match(r"^\s{2,}-\s", ln):
+            skip = False
+        if not skip:
+            out.append(ln)
+    return out
+
+
+def artifact_hash(store: Store, name: str, legacy: bool = False) -> str | None:
+    """The artifact's content hash. `legacy` is the hash before 3.33.0 (risk fields included), so a review recorded
+    then still matches after the upgrade."""
     paths = artifact_paths(store, name)
     if not paths:
         return None
@@ -8454,6 +8553,8 @@ def artifact_hash(store: Store, name: str) -> str | None:
         body = [ln.rstrip() for i, ln in enumerate(lines) if not (i < 12 and _VOLATILE.match(ln))]
         if name == "plan":  # dependency-only edits are not scope: they keep the plan review valid
             body = [ln for ln in body if not _DEP_LINE.match(ln)]
+            if not legacy:
+                body = _without_risk(body)
         h.update(path.relative_to(store.dev).as_posix().encode() + b"\0" + "\n".join(body).strip().encode() + b"\0")
     return h.hexdigest()[:16]
 
@@ -8473,7 +8574,8 @@ def stale_report(store: Store) -> dict:
             untracked.append(n)
             continue
         ups = r.get("upstream") or {}
-        why = [d for d in ARTIFACT_DEPS[n] if cur.get(d) is not None and ups.get(d) != cur[d]]
+        why = [d for d in ARTIFACT_DEPS[n] if cur.get(d) is not None and ups.get(d) != cur[d]
+               and not (d == "plan" and ups.get(d) == artifact_hash(store, d, legacy=True))]
         if why:
             direct[n] = why
     stale: dict[str, list[str]] = {}
@@ -8498,7 +8600,8 @@ def stale_report(store: Store) -> dict:
             continue
         if r.get("verdict") != "pass" or not r.get("hashes"):
             continue
-        changed = [x for x in arts if cur.get(x) is not None and r["hashes"].get(x) != cur[x]]
+        changed = [x for x in arts if cur.get(x) is not None and r["hashes"].get(x) != cur[x]
+                   and not (x == "plan" and r["hashes"].get(x) == artifact_hash(store, x, legacy=True))]
         upstream = sorted({x for x in arts if x in stale})
         if changed or upstream:
             reviews.append({"review": rname, "changed": changed, "stale_artifacts": upstream})
@@ -9449,6 +9552,20 @@ def next_command(store: Store) -> str:
     return "/dev-kit:plan" if not ts else "/dev-kit:backlog"
 
 
+def maintenance_preauthorized(store: Store) -> bool:
+    """Whether pause point `maintenance_open` lets a run open the maintenance cycle alone: `preauthorize`, and every
+    queued issue it would take has a severity in `limit.severities` (default: low only)."""
+    pp = ((store.state.get("autonomy") or {}).get("pause_policy") or {}).get("maintenance_open") or {}
+    if pp.get("action") != "preauthorize":
+        return False
+    md = maintenance_draft(store)
+    if not md:
+        return False
+    allowed = set((pp.get("limit") or {}).get("severities") or ["low"])
+    iss = issues(store)
+    return all((iss.get(k) or {}).get("severity") in allowed for k in md["issues"])
+
+
 def drive_step(store: Store) -> dict:
     """The autopilot loop's next move with no model judgement (3.32.0): the command `next_command` names, split into the
     skill and its arguments, or why the run must stop or ask instead. {"action": "run"|"ask"|"stop", "skill", "args",
@@ -9469,6 +9586,9 @@ def drive_step(store: Store) -> dict:
     if rel.get("status") == "awaiting_approval" and skill == "release":
         return {**base, "action": "stop", "skill": skill, "args": args, "why": f"{rel.get('release') or 'the release'} waits for the user's approval"}
     if skill == "issue" and args == "--maintenance":
+        if maintenance_preauthorized(store):  # pause point maintenance_open (3.33.0)
+            return {**base, "action": "run", "skill": skill, "args": args,
+                    "why": "queued issues within the preauthorized severities: open the maintenance cycle"}
         return {**base, "action": "ask", "skill": skill, "args": args, "why": "queued issues and no open milestone: maintenance cycle"}
     if skill == "interview" and args == "--gaps":
         return {**base, "action": "ask", "skill": skill, "args": args, "why": "open questions or blocked tasks"}
@@ -9664,6 +9784,43 @@ def cmd_release_decide(store: Store, a: argparse.Namespace) -> None:
         print(f"  warning: {w}")
 
 
+def archive_release_qa(store: Store, rid: str) -> None:
+    """The release audit works in .dev/qa/release/, one folder for every release: the next release's round 1 used to
+    overwrite this one's plan and findings (3.33.0). Once a release is recorded its audit moves to
+    .dev/qa/releases/<R>/, and the next release starts from an empty folder."""
+    src = store.dev / "qa" / "release"
+    if not src.is_dir() or not any(src.iterdir()):
+        return
+    dst = store.dev / "qa" / "releases" / rid
+    if dst.exists():
+        dst = dst.with_name(f"{rid}-{int(time.time())}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.move(str(src), str(dst))
+    except OSError as e:
+        print(f"note: the release audit stays in .dev/qa/release/ ({e})")
+        return
+    print(f"release audit kept in {dst.relative_to(store.root)}")
+
+
+def commit_release_record(store: Store, rel: dict) -> None:
+    """The record of a release (state, log, flow.json) is written after the release commit and its tag, so it used to
+    be left uncommitted and the tag's successor never said the project was released (3.33.0). Commit only `.dev/`,
+    when the repository has commits and nothing else is staged; the tag stays on the release commit."""
+    if _git(store, "rev-parse", "--verify", "--quiet", "HEAD^{commit}") is None:
+        return
+    if (_git(store, "diff", "--cached", "--name-only") or "").strip():
+        print("note: other changes are staged, so the release record was not committed: commit .dev/ yourself")
+        return
+    if _gitc(store.root, "add", "--", ".dev", timeout=60).returncode != 0:
+        return
+    if not (_git(store, "diff", "--cached", "--name-only", "--", ".dev") or "").strip():
+        return
+    r = _gitc(store.root, "commit", "-m", f"chore(release): record {rel['tag']} in .dev", "--", ".dev", timeout=60)
+    if r.returncode == 0:
+        print(f"release record committed ({str(_git(store, 'rev-parse', '--short', 'HEAD'))}); the tag {rel['tag']} stays on the release commit")
+
+
 def cmd_release_record(store: Store, a: argparse.Namespace) -> None:
     """Record a cut release: the milestones it ships no longer wait for a release (conventions.md §19). A planned
     release is recorded only after its approval (`release-decide --approve`)."""
@@ -9719,6 +9876,10 @@ def cmd_release_record(store: Store, a: argparse.Namespace) -> None:
         rel["hotfix"] = a.hotfix
     store.state.setdefault("releases", []).append(rel)
     store.save()
+    hooks = [lambda: archive_release_qa(store, rid)] if rid else []
+    if not getattr(a, "no_commit", False):
+        hooks.append(lambda: commit_release_record(store, rel))
+    store.after_commit = hooks
     store.log(f"release {rel['version']} ({rel['tag']}): {', '.join(names) or 'hotfix ' + str(a.hotfix)}")
     print(f"release {rel['version']} recorded ({rel['tag']}): {', '.join(names) or 'hotfix ' + a.hotfix} · phase {phase_label(store)}")
     if rid and (store.state.get("flags") or {}).get(flag_name(rid)):
@@ -10567,7 +10728,7 @@ def plan_edit(store: Store, ops: list[dict], text: str) -> tuple[str, list[str],
                      "acceptance": i.get("acceptance") or [f"{iid} resolved: {i['title']}"],
                      "test_notes": f"start with a failing regression test that reproduces {iid}" if i["type"] == "bug"
                      else f"cover the change with tests; see {iid}",
-                     "files": [], "commit": None, "blocked_reason": None, "source": f"issue:{iid}",
+                     "files": list(i.get("files") or []), "commit": None, "blocked_reason": None, "source": f"issue:{iid}",
                      "started_at": None, "done_at": None, **({"scope_after_freeze": True} if ms[m].get("frozen_at") else {})}
                 ts[tid] = t
                 doc.put({"kind": "task", "id": tid, "lines": task_block(tid, t).rstrip("\n").splitlines()}, m, before)
@@ -10887,8 +11048,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("challenge"); s.set_defaults(fn=cmd_challenge); s.add_argument("action", choices=["record"])
     s.add_argument("milestone"); s.add_argument("--from", dest="from_file", required=True)
-    s = sub.add_parser("slot"); s.set_defaults(fn=cmd_slot); s.add_argument("action", choices=["open", "close", "show", "check", "apply"])
-    s.add_argument("n", type=int); s.add_argument("--task"); s.add_argument("--agent"); s.add_argument("--allow", action="append")
+    s = sub.add_parser("slot"); s.set_defaults(fn=cmd_slot); s.add_argument("action", choices=["open", "close", "show", "check", "apply", "list"])
+    s.add_argument("n", type=int, nargs="?"); s.add_argument("--task"); s.add_argument("--agent"); s.add_argument("--allow", action="append")
     s.add_argument("--since"); s.add_argument("--cwd"); s.add_argument("--worktree", action="store_true")
     s.add_argument("--remove", action="store_true")
     s = sub.add_parser("reconcile"); s.set_defaults(fn=cmd_reconcile); s.add_argument("--milestone"); s.add_argument("--since")
@@ -11022,7 +11183,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("release"); s.add_argument("--approve", action="store_true"); s.add_argument("--reject", action="store_true")
     s.add_argument("--feedback", action="append", help="one rejection item (repeat); each becomes a fix task")
     s = sub.add_parser("release-record"); s.set_defaults(fn=cmd_release_record)
-    s.add_argument("--version", required=True); s.add_argument("--tag")
+    s.add_argument("--version", required=True); s.add_argument("--tag"); s.add_argument("--no-commit", action="store_true", help="leave the record uncommitted (the release commit is made later)")
     s.add_argument("--release", help="the planned release (R1…) being recorded, after its approval")
     s.add_argument("--milestones", help="comma-separated; default: every closed milestone not released yet")
     s.add_argument("--hotfix", help="patch release of a hotfix task; ships no milestone")
@@ -11057,11 +11218,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--class", dest="cls", required=True); s.add_argument("--severity"); s.add_argument("--effort")
     s.add_argument("--affects"); s.add_argument("--origin", default="user"); s.add_argument("--acceptance", action="append")
     s.add_argument("--note"); s.add_argument("--force", action="store_true")
+    s.add_argument("--files", help="comma-separated: the files the fix will touch (its task's files:, the fence)")
     s.add_argument("--force-class", metavar="REASON", help="keep a class the severity does not suggest (§15), with the reason")
     s = sub.add_parser("issue"); s.set_defaults(fn=cmd_issue); s.add_argument("id")
     s.add_argument("--status"); s.add_argument("--class", dest="cls"); s.add_argument("--severity"); s.add_argument("--effort")
     s.add_argument("--force-class", metavar="REASON")
-    s.add_argument("--link"); s.add_argument("--duplicate-of"); s.add_argument("--note")
+    s.add_argument("--link"); s.add_argument("--duplicate-of"); s.add_argument("--note"); s.add_argument("--files")
     s = sub.add_parser("pull-issues"); s.set_defaults(fn=cmd_pull_issues); s.add_argument("milestone"); s.add_argument("--dry-run", action="store_true")
     s = sub.add_parser("cooldown"); s.set_defaults(fn=cmd_cooldown); s.add_argument("milestone"); s.add_argument("--dry-run", action="store_true")
     s = sub.add_parser("backlog"); s.set_defaults(fn=cmd_backlog)
@@ -11094,6 +11256,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.fn in MUTATING:
         with store.transaction():
             args.fn(store, args)
+        for hook in getattr(store, "after_commit", []):  # work on the files the transaction just wrote (git)
+            hook()
         if getattr(store, "exit_code", 0):  # a refusal whose record (a question, an event) must still be committed
             sys.exit(store.exit_code)
     else:
@@ -11101,4 +11265,10 @@ def main(argv: list[str] | None = None) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+        sys.stdout.flush()
+    except BrokenPipeError:  # `… | head` closed the pipe: the reader has what it wanted (3.33.0)
+        with contextlib.suppress(OSError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)

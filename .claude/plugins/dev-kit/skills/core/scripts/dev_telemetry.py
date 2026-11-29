@@ -94,13 +94,31 @@ def denylist(dev: Path) -> set[str]:
                 add(line.split("—", 1)[-1] if line.startswith("# ") else line.split(":", 1)[-1])
     except OSError:
         pass
-    return words - {"the", "and", "app", "api", "web", "project", "brief", "core", "entities", "relationships"}
+    return words - COMMON_WORDS
+
+
+# words a note about the kit needs and that say nothing about a project, even when the brief uses them (3.33.0: the
+# hello-world feedback was refused for "only", "none", "tiny", "program", "tests")
+COMMON_WORDS = frozenset("""
+the and app api web project brief core entities relationships for with without not but are was were has have had this
+that these those its from into onto over under than then when where which while who why how what all any each every
+few more most other some such only own same too very can will just should now also none one two three tiny small large
+big simple new old first last next per via yes use used uses using make made run runs ran test tests testing tested
+program programs command commands line lines option options module modules package packages packaged unit units file
+files code data user users name names python node java script scripts tool tools build builds check checks error errors
+output input print prints step steps task tasks milestone milestones release releases review reviews plan plans gate
+gates issue issues fix fixes bug bugs doc docs note notes page pages type types value values text local learning
+personal prototype quality fine maximum minimum autonomy network database deploy production stdlib library cli
+""".split())
 
 
 def check_note(note: object, deny: set[str]) -> str:
     if not isinstance(note, str) or not note.strip():
         raise ValueError("feedback note must be a non-empty string")
     note = " ".join(note.split())
+    # "plan/review" is two words, not a path: read it as "plan or review" (3.33.0); a real path still has a dot,
+    # a leading slash or more than one segment
+    note = re.sub(r"(?<![\w./\\])([A-Za-z][\w-]*)/([A-Za-z][\w-]*)(?![\w./\\])", r"\1 or \2", note)
     if len(note) > 140:
         raise ValueError("feedback note longer than 140 characters")
     for rx, what in ((URL_RE, "a URL"), (EMAIL_RE, "an e-mail"), (PATH_RE, "a file path"),
@@ -173,7 +191,7 @@ def check_field(key: str, kind: str, v: object, deny: set[str]) -> object:
         return v
     if kind == "mtok":
         if not isinstance(v, dict) or set(v) - {"model", "effort"}:
-            raise ValueError(f"{key} must be {{model, effort}}")
+            raise ValueError(f"{key} must be {{model, effort}}: pass it with --json '{{\"{key}\": {{\"model\": \"sonnet\", \"effort\": \"high\"}}}}'")
         return {k: _tok(x) for k, x in v.items()}
     if kind == "numdict":
         if not isinstance(v, dict) or not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v.values()):

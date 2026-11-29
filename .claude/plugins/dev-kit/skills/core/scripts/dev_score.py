@@ -894,6 +894,17 @@ def main(argv: list[str] | None = None) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(json.dumps(res, indent=2, ensure_ascii=False) if a.json else render(res))
+    if res["verdict"] != "pass" and not a.json:  # an auditor's own verdict is its opinion; the score decides (3.33.0)
+        said = []
+        for p_ in paths:
+            try:
+                if str(json.loads(p_.read_text(encoding="utf-8")).get("verdict") or "").lower() == "pass":
+                    said.append(p_.stem)
+            except (OSError, ValueError, AttributeError):
+                pass
+        if said:
+            print(f"note: {', '.join(said)} said pass, but the score is below the cut-off: the score decides, so revise "
+                  "the findings that cost the most points (the table above)")
     root = Path(a.root).resolve()
     dev = next((d / ".dev" for d in [root, *root.parents] if (d / ".dev" / "state.json").exists()), None)
     if dev is not None:

@@ -2,6 +2,36 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.33.0 — 2026-11-29
+
+The hello-world lifecycle ran again on 3.32.0 and went the whole way (idea to v0.1.0, then a reported bug through a maintenance cycle to v0.1.1). Eduardo approved fixing the 17 smaller findings of that run; this version holds them.
+
+### Fixed
+- **The release record was left uncommitted.** `release-record` runs after the release commit and its tag, so `state.json`, `log.md` and `releases/R<n>/flow.json` stayed dirty and the next commit still said the project was in construction. It now commits `.dev/` itself (`chore(release): record v<version> in .dev`; the tag stays on the release commit; `--no-commit` leaves it).
+- **One folder for every release audit.** The next release's round 1 overwrote the last one's plan and findings in `.dev/qa/release/`. A recorded release's audit moves to `.dev/qa/releases/<R>/`.
+- `qa-baseline release` and `qa-watch release` failed with "unknown milestone release", although `audit-brief release` points the auditors to the release baseline.
+- Auditor slots stayed open after the gate: `qa-close` closes them, and the `qa` skill says an auditor's slot is only its `Slot:` line, never `slot open`.
+- `arch-verify` reported a module planned under `src/` (or `lib/`) as not installed.
+- The e2e command of `architecture.md` §8 ran with the test named twice when the cell already named it.
+- `issue --note` replaced the earlier note; notes now add up.
+- `set-risk` made a passed plan review stale: the risk fields are routing, not scope, and no longer count in the plan's hash (a review recorded before still matches).
+- `dev_state.py … | head` printed a BrokenPipe traceback.
+- The tip after an intangible issue said to turn the cool-down on even when it was on.
+
+### Added
+- `slot list`.
+- Pause point `maintenance_open` (`conventions.md` §10): `preauthorize` with `limit.severities` (`low`, `medium`) lets an unattended run open the maintenance cycle alone (`drive` returns `run`); it parks by default at `milestone` and `unattended`.
+- `add-issue --files` / `issue --files`: the files the fix will touch become its task's `files:` (they used to be empty, so the fence had nothing to allow).
+- `sync-plan` warns about a feature or fix task with no test file in `files:` (the fence lets an implementer write only listed tests and tests named after a listed file).
+
+### Changed
+- Feedback notes read "plan/review" as "plan or review" instead of refusing a path, and common words ("only", "none", "tests", "program"…) no longer count as the project's name.
+- `event skill_end` takes `result=` / `outcome=` as `status`; the escalation event's error shows the JSON form it expects.
+- The release audit skips `docs-reviewer` when `review docs` passed on the docs as they are (they were reviewed twice on one commit), and `docs` keeps diagrams that `dev_diagram.py check` says are current.
+- Autopilot reads conventions §6, §10, §15 and §19 up front (about 27 KB instead of 61 KB) and the others only when its text cites them.
+- `dev_score.py score` says when an auditor wrote "pass" but the score is below the cut-off; the `review` skill says the score decides.
+- The interview's `unattended` warning mentions preauthorizing the maintenance cycle; the architecture template says §8 commands use the project's own interpreter (`.venv/bin/python`).
+
 ## 3.32.0 — 2026-11-29
 
 Eduardo had the whole lifecycle run on a throwaway hello-world project (idea to v0.1.0, then a bug reported after the release) and approved every proposal of the report (19, in four priorities). This version holds all of them: the bugs that broke the flow (P0), the release audit and the moves that need no model (P1), the checks of the record (P2) and the polish (P3).
