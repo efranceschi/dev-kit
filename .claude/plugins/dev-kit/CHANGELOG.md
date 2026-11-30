@@ -2,6 +2,21 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.36.0 — 2026-11-30
+
+After 3.35.0 Eduardo asked for a sweep of what Claude Code's terminal shows and the board does not, and for all of it to reach the board.
+
+### Fixed
+- **The QA baseline never reached telemetry when a check had no command.** `qa-baseline` logged `"n/a"`, which telemetry refuses as a token, so the whole event was dropped (the hello-world runs have none). It is logged as `na` now.
+
+### Added
+- **Long runs on the board.** Commands run as kit jobs (`dev_state.py job`, the full suite for example) show in Live while they run (time against the limit, "silent N" once the output stops) and for half an hour after they end (how they ended, the exit code); they count in the Live badge and the header names them ("full-suite for 4m"). Before, the board listed a job only once it hit its limit or went silent, in Needs you. Board data: `jobs`.
+- **QA baseline.** The milestone's QA view has a Baseline section (suite, lint, type check: pass, fail or none, and when) from the latest `qa_baseline` event; the activity feed says "Baseline of M1: suite pass · lint fail · type check none".
+- **Settled auditors.** An auditor that `qa-watch --settle` records as incomplete shows as `stalled` in the round instead of `running`, and the feed says "test-auditor on M1 stopped answering (16 min idle): recorded as incomplete".
+- **Fence denials in the activity feed.** Each `fence_deny` reads "implementer (T-003) was stopped by the fence: command outside its worktree (bash)"; a burst folds into "N more like this". Before, they only showed as a lesson after they repeated.
+- **Long runs in the feed**: "Long run full-suite started" and "Long run full-suite failed after 4m".
+- `/dev-kit:diagram` runs show on the Architecture step and `/dev-kit:backlog` on the Backlog, like the other skills (the rest of the commands with no place, such as costs, debug and settings, only read and already show in the header and in Live).
+
 ## 3.35.0 — 2026-11-30
 
 Eduardo asked why `requirements-reviewer` had no sign on the board. The agent logged its start and end, with model and time, but the board never drew it: the panel under the flow skipped the review steps on purpose, the review nodes had no agent chips (the QA gate has them), and once the score was in nothing said who reviewed.

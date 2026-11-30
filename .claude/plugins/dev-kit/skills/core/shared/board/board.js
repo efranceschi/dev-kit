@@ -588,6 +588,7 @@
     ux: ["conception", "step:ux"], ui: ["conception", "step:ui"], plan: ["planning", "step:plan"], issue: ["planning", "backlog"],
     qa: ["construction", "qa"], implement: ["construction", "tasks"], test: ["construction", "tasks"],
     usability: ["stable", "checks"], docs: ["stable", "checks"], release: ["stable", "releases"], deploy: ["stable", "prod"],
+    diagram: ["conception", "step:architecture"], backlog: ["planning", "backlog"],
   };
   const REVIEW_PLACE = { prd: ["conception", "step:prd"], design: ["conception", "step:ui"], plan: ["planning", "step:plan"], docs: ["stable", "checks"], ux: ["stable", "checks"] };
   function runPlace(r) {
@@ -625,10 +626,23 @@
   }
 
   // ------------------------------------------------------------------ Live: the connection, and on hover or click what runs now
+  /** A long command run as a kit job (dev_state.py job, conventions §17): running, or how it ended. */
+  const jobRunning = (j) => j.state === "running" || j.state === "starting";
+  const JOB_WORD = tmap({ running: N_("running"), starting: N_("starting"), passed: N_("passed"), failed: N_("failed"), timed_out: N_("timed out"), stopped: N_("stopped"), lost: N_("lost") });
+  function jobLi(j) {
+    const run = jobRunning(j);
+    const cls = run ? (j.stalled ? "bad" : "wait") : j.state === "passed" ? "ready" : "bad";
+    return h("li", { title: j.command || null },
+      h("code", { text: j.name }), h("span", { class: `chip ${cls}`, text: j.stalled && run ? tr("silent {v}", { v: dur(j.silent_s || 0) }) : JOB_WORD[j.state] || j.state }),
+      h("span", { class: "card-sub" }, run ? [tr(" for "), since(j.started_at), j.timeout_s ? tr(" of {v}", { v: dur(j.timeout_s) }) : null]
+        : [j.exit_code != null && j.state !== "passed" ? tr("exit {v} · ", { v: j.exit_code }) : null, tr("ended {v}", { v: ago(parseT(j.ended_at)) })]),
+      j.log && hasDoc(j.log.replace(/^\.dev\//, "")) ? docLink(j.log.replace(/^\.dev\//, ""), tr("log")) : null);
+  }
   function renderRunning() {
     const runs = skillRuns(), ags = activeAgents();
     const nx = data.next && data.next.command;
-    const n = runs.length + ags.length;
+    const jobs = data.jobs || [], jrun = jobs.filter(jobRunning), jend = jobs.filter((j) => !jobRunning(j));
+    const n = runs.length + ags.length + jrun.length;
     const badge = $("live-n");
     badge.hidden = !n;
     badge.textContent = String(n);
@@ -640,8 +654,10 @@
         h("span", { class: "agent-chip" }, agentBits(a, true)),
         a.node ? (TASK_RE.test(a.node) ? h("button", { type: "button", class: "tid-btn", text: a.node, onclick: () => openTask(a.node) })
           : h("span", { class: "chip", text: a.node.replace("GATE:", "QA ") })) : h("span", { class: "card-sub", text: tr("not linked") }))))] : null,
+      jrun.length ? [h("p", { class: "pop-title", text: tr("Long runs") }), h("ul", { class: "rn-list" }, jrun.map(jobLi))] : null,
+      jend.length ? [h("p", { class: "pop-title", text: tr("Long runs that ended") }), h("ul", { class: "rn-list" }, jend.map(jobLi))] : null,
       !n && nx && !runningRun(nx) ? h("p", { class: "pop-note top" }, tr("Next step: "), cmd(nx)) : null,
-      h("p", { class: "pop-note", text: tr("Skills and agents show here while Claude Code runs them (from the session log); Live means this page is connected to the board's server.") }));
+      h("p", { class: "pop-note", text: tr("Skills, agents and long runs show here while Claude Code runs them (from the session log); Live means this page is connected to the board's server.") }));
   }
   // hover opens it too (a click keeps it open; touch screens use the click)
   (() => {
@@ -1992,13 +2008,25 @@
     question_open: N_("Question {id}: {text}"), question_answered: N_("{id} answered: {text}"), issue_new: N_("New {type} {id}: {title}"), issue_classified: N_("{id} classified as {cls}"),
     release_submitted: N_("{release} submitted for your approval"), release_approved: N_("{release} approved"), release_rejected: N_("{release} rejected: fixes planned"),
     released: N_("Released {version} ({tag})"), deploy: N_("Deploy to {env}: {status} ({sha})"), review: N_("Review of the {name}: {value}{score_part}"),
-    checkpoint: N_("{target_word} {decision_word}"), failure: N_("/dev-kit:{skill} {scope} failed") });
+    checkpoint: N_("{target_word} {decision_word}"), failure: N_("/dev-kit:{skill} {scope} failed"),
+    qa_baseline: N_("Baseline of {milestone}: suite {suite} · lint {lint} · type check {typecheck}"),
+    auditor_stalled: N_("{agent} on {milestone} stopped answering ({idle} min idle): recorded as incomplete"),
+    fence_deny: N_("{agent}{scope_part} was stopped by the fence: {reason_word} ({tool})"),
+    job_started: N_("Long run {name} started"), job_ended: N_("Long run {name} {state_word} after {took}") });
+  const FENCE_WORD = tmap({ outside_cwd: N_("command outside its worktree"), outside_worktree: N_("file outside its worktree"), outside_files: N_("file outside its task"),
+    budget_spent: N_("time budget spent"), self_match_poll: N_("process listing"), untimed_script: N_("script with no time limit"), manual_adopt: N_("worktree applied by hand"),
+    git_no_verify: N_("commit without checks"), git_force_push: N_("force push"), git_rebase: N_("rebase"), git_reset_hard: N_("hard reset") });
   function feedText(r) {
     const v = { ...(r.vars || {}) };
     v.score_part = v.score ? ` (${v.score})` : "";
     v.reason_part = v.reason ? ` · ${v.reason}` : "";
     v.target_word = v.target === "prd" ? tr("PRD") : tr("Plan");
     v.decision_word = v.decision === "confirm" ? "confirmed" : tr("sent back for changes");
+    v.scope_part = v.scope ? ` (${v.scope})` : "";
+    v.reason_word = FENCE_WORD[v.reason] || String(v.reason || "").replace(/_/g, " ");
+    v.state_word = JOB_WORD[v.state] || v.state;
+    if (v.secs != null) v.took = dur(Number(v.secs));
+    if (r.kind === "qa_baseline") ["suite", "lint", "typecheck"].forEach((k) => { v[k] = BASE_WORD[v[k]] || v[k]; });
     return (FEED_TEXT[r.kind] || r.kind).replace(/\{(\w+)\}/g, (_, k) => (v[k] != null ? String(v[k]) : "")).replace(/\s+$/, "");
   }
   let fullLog = false;
@@ -2139,6 +2167,8 @@
     const want = here.key === "qa" ? "qa" : here.key === "plan" || here.key === "build" ? "tasks" : null;
     if (want && view !== want) { view = want; applyView(); }
   }
+  const BASE_WORD = tmap({ pass: N_("pass"), fail: N_("fail"), na: N_("none") });
+  /** The QA of a milestone: baseline, auditors and challengers of the round, blocking findings. */
   function renderQaPanel(m) {
     const box = $("qa-panel");
     if (!m) { fill(box); return; }
@@ -2177,7 +2207,12 @@
       (m.exit_check.acs || []).length ? tr("acs: {v}", { v: (m.exit_check.acs || []).join(", ") }) : null].filter(Boolean).join(" · "))
       : h("div", { class: "empty", text: tr("No exit_check in the plan for this milestone") });
     const problems = (m.gate_checks || []).length ? h("ul", { class: "list" }, m.gate_checks.map((g) => h("li", {}, h("span", { class: "id", text: g.hard ? "⛔" : "!" }), h("span", { text: gateText(g.text) })))) : null;
-    fill(box, sect(tr("Auditors{v}", { v: r ? tr(" · round {n}", { n: r.n }) : "" }), auditors), challengers ? sect(tr("Challengers"), challengers) : null, sect(tr("Blocking findings open"), openBugs && funOn() ? bugTrail(openBugs) : null, blocking, report ? h("p", { class: "sub" }, docLink(report, tr("Open the QA report"))) : null),
+    const bl = x.qa.baseline;
+    const BASE_CLS = { pass: "ready", fail: "bad" };
+    const baseline = bl ? h("p", { class: "qa-baseline" }, [["suite", tr("suite")], ["lint", tr("lint")], ["typecheck", tr("type check")]].map(([k, w]) =>
+      h("span", { class: `chip ${BASE_CLS[bl[k]] || ""}`, title: tr("Measured once before the auditors, who read it instead of running it again") }, `${w}: ${BASE_WORD[bl[k]] || bl[k] || "?"}`)),
+      bl.at ? h("span", { class: "sub" }, " ", ago(parseT(bl.at))) : null) : null;
+    fill(box, baseline ? sect(tr("Baseline"), baseline) : null, sect(tr("Auditors{v}", { v: r ? tr(" · round {n}", { n: r.n }) : "" }), auditors), challengers ? sect(tr("Challengers"), challengers) : null, sect(tr("Blocking findings open"), openBugs && funOn() ? bugTrail(openBugs) : null, blocking, report ? h("p", { class: "sub" }, docLink(report, tr("Open the QA report"))) : null),
       sect(tr("Fixes"), fixedN && funOn() ? swatter(fixedN) : null, fixes), sect(tr("Hard floor"), hf), sect(tr("Exit check"), ex), problems ? sect(tr("What still stops the gate"), problems) : null);
   }
 
@@ -3401,6 +3436,7 @@
     const work = [...runs].reverse().find((r) => !["autopilot", "board"].includes(r.skill));
     if (orch) parts.push(tr("{v} for {d}", { v: orch.skill, d: dur((Date.now() - parseT(orch.started_at)) / 1000) }));
     if (work) parts.push(tr("{v} for {d}", { v: actionLabel(runCmd(work)).replace(/^Run /, ""), d: dur((Date.now() - parseT(work.started_at)) / 1000) }));
+    (data.jobs || []).filter(jobRunning).forEach((j) => parts.push(tr("{v} for {d}", { v: j.name, d: dur((Date.now() - parseT(j.started_at)) / 1000) })));
     const last = Math.max(0, ...[...(data.log || []), ...(data.feed || [])].map((r) => parseT(r.at)).filter(Number.isFinite));
     if (last) parts.push(tr("last event {v}", { v: ago(last) }));
     $("updated").textContent = parts.join(" · ");

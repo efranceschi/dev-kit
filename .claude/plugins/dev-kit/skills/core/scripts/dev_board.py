@@ -856,6 +856,10 @@ def qa_detail(dev: Path, m: str, info: dict, events: list[dict], run: dict | Non
             rounds[n] = {"n": n, "value": e.get("value"), "score": e.get("score"), "at": e.get("ts"),
                          "reason": (info.get("round_reasons") or {}).get(str(n))}
     out: dict = {"runs": int(info.get("qa_runs") or 0), "note": info.get("gate_note"), "history": [rounds[k] for k in sorted(rounds)]}
+    # the baseline qa-baseline measured before the auditors (suite, lint, type check): what the terminal prints first
+    base = next((e for e in reversed(events) if e.get("event") == "qa_baseline" and e.get("scope") == m), None)
+    if base:
+        out["baseline"] = {"suite": base.get("suite"), "lint": base.get("lint"), "typecheck": base.get("typecheck"), "at": base.get("ts")}
     try:
         sc = json.loads((dev / "qa" / m / "scores.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -900,6 +904,12 @@ def qa_detail(dev: Path, m: str, info: dict, events: list[dict], run: dict | Non
             else:
                 x.update(state="done" if e.get("status") in (None, "ok", "done") else str(e.get("status")), findings=e.get("findings"),
                          duration_s=e.get("duration_s"), model=e.get("model") or x["model"])
+        # an auditor that qa-watch settled as incomplete (stalled, past its budget, or ended without its result)
+        stalled = {_short(e.get("agent")) for e in events if e.get("event") == "auditor_stalled" and e.get("scope") == m
+                   and e.get("session") == run["session"] and _ts(e.get("ts")) >= start}
+        for a in stalled:
+            if a in auditors:
+                auditors[a]["state"] = "stalled"
         out["round"] = {"n": out["runs"] + 1, "started_at": run["started_at"], "done": done,
                         "spawned": len(started), "auditors": list(auditors.values()), "challengers": list(challengers.values())}
     return out
@@ -1023,9 +1033,44 @@ def user_feed(log_rows: list[dict], events: list[dict], tasks: dict) -> list[dic
     for e in events:
         if e.get("event") == "skill_start" and e.get("skill") == "qa" and e.get("scope"):
             rows.append({"at": e.get("ts"), "kind": "qa_round_started", "vars": {"milestone": str(e["scope"])}})
+        elif e.get("event") == "qa_baseline" and e.get("scope"):
+            rows.append({"at": e.get("ts"), "kind": "qa_baseline", "vars": {"milestone": str(e["scope"]), "suite": str(e.get("suite") or "?"),
+                                                                           "lint": str(e.get("lint") or "?"), "typecheck": str(e.get("typecheck") or "?")}})
+        elif e.get("event") == "auditor_stalled":
+            rows.append({"at": e.get("ts"), "kind": "auditor_stalled", "vars": {"agent": _short(e.get("agent")), "milestone": str(e.get("scope") or ""),
+                                                                               "idle": round(float(e.get("idle_s") or 0) / 60)}})
+        elif e.get("event") == "fence_deny":
+            rows.append({"at": e.get("ts"), "kind": "fence_deny", "vars": {"agent": _short(e.get("agent")), "scope": str(e.get("scope") or ""),
+                                                                          "tool": str(e.get("tool") or ""), "reason": str(e.get("reason") or "")}})
+        elif e.get("event") == "job" and e.get("transition") in ("start", "passed", "failed", "timed_out", "stopped", "lost"):
+            rows.append({"at": e.get("ts"), "kind": "job_started" if e["transition"] == "start" else "job_ended",
+                         "vars": {"name": str(e.get("name") or ""), "state": str(e["transition"]),
+                                  "secs": max(0, round(float(e.get("duration_s") or 0)))}})
         elif e.get("event") == "skill_end" and e.get("status") in ("failed", "error") and e.get("skill") not in ("board", None):
             rows.append({"at": e.get("ts"), "kind": "failure", "vars": {"skill": str(e["skill"]), "scope": str(e.get("scope") or "")}})
     return sorted(rows, key=lambda r: _ts(r.get("at")), reverse=True)[:LOG_TAIL]
+
+
+JOB_RECENT_S = 1800  # a job that ended this long ago still shows, with how it ended
+
+
+def jobs_data(store) -> list[dict]:
+    """Long commands run as kit jobs (`dev_state.py job`, conventions.md §17): the running ones, with time against
+    their limit and how long the output has been silent, and those that ended in the last half hour. The terminal
+    shows `job wait` lines; Needs you only listed a job once it hit its limit or went silent."""
+    try:
+        rows = ds.jobs_all(store)
+    except Exception:  # noqa: BLE001 - a broken job file never breaks the board
+        return []
+    now = time.time()
+    out = []
+    for j in rows:
+        running = j.get("state") in ("running", "starting")
+        if not running and now - float(j.get("ended_ts") or 0) > JOB_RECENT_S:
+            continue
+        out.append({k: j.get(k) for k in ("name", "state", "started_at", "ended_at", "elapsed_s", "timeout_s", "silent_s",
+                                           "stalled", "exit_code", "log")} | {"command": str(j.get("command") or "")[:120]})
+    return sorted(out, key=lambda j: (j["state"] not in ("running", "starting"), str(j.get("started_at") or "")))
 
 
 def denied_permissions(root: Path) -> list[dict]:
@@ -1160,7 +1205,7 @@ def build_state(root: Path, board: dict | None = None) -> dict:
         "current_milestone": ds.current_milestone(store),
         "next": {"task": nxt, "reason": why, "command": ds.next_command(store)},
         "milestones": milestones, "tasks": tasks,
-        "reviews": s.get("reviews") or {}, "review_agents": review_agents(events),
+        "reviews": s.get("reviews") or {}, "review_agents": review_agents(events), "jobs": jobs_data(store),
         "quality": ds.quality_cfg(store),
         "lifecycle": lifecycle(s.get("autonomy") or {}),
         "backlog": backlog,

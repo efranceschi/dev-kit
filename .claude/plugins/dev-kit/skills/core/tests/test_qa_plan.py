@@ -108,6 +108,10 @@ class TestBaselineAndFloor(QaBase):
         self.assertEqual(base["suite"]["status"], "pass")
         self.assertEqual(base["lint"]["status"], "pass")
         self.assertEqual(base["typecheck"]["status"], "n/a")
+        # the event reaches telemetry even with an "n/a" check (the board shows it), logged as the token "na"
+        evs = [json.loads(x) for x in (self.dev / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()]
+        ev = [e for e in evs if e["event"] == "qa_baseline"][-1]
+        self.assertEqual((ev["scope"], ev["suite"], ev["lint"], ev["typecheck"]), ("M1", "pass", "pass", "na"))
         out = self.ds("hard-floor", "run", "M1").stdout
         self.assertIn("M1 hard floor: pass", out)
         floor = json.loads((self.dev / "qa" / "M1" / "hard-floor.json").read_text(encoding="utf-8"))

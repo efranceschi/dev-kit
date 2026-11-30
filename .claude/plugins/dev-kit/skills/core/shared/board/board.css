@@ -1563,3 +1563,5 @@ dialog.modal[open] { animation: pop-in .18s ease-out; }
 /* who reviewed an artifact (review_agents), one line under its score row */
 .list > .reviewer-line { margin: -2px 0 6px 4px; font-size: 12px; color: var(--text-muted); list-style: none; }
 .reviewer-line strong { color: var(--text); font-weight: 600; }
+/* the QA baseline (suite, lint, type check) measured before the auditors */
+.qa-baseline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; }

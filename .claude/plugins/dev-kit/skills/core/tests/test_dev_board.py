@@ -140,6 +140,53 @@ class ReviewAgentsTest(unittest.TestCase):
         self.assertEqual((first["state"], first["model"], first["effort"], first["duration_s"]), ("done", "opus", "high", 120.0))
 
 
+class TerminalOnlyTest(unittest.TestCase):
+    """What the terminal printed and the board did not: QA baseline, settled auditors, fence denials, long jobs."""
+    def setUp(self):
+        sys.path.insert(0, str(BOARD.parent))
+
+    def test_feed_rows_for_baseline_stall_fence_and_jobs(self):
+        import dev_board as db
+        evs = [{"event": "qa_baseline", "ts": "2026-01-01T00:01:00Z", "scope": "M1", "suite": "fail", "lint": "pass", "typecheck": "na"},
+               {"event": "auditor_stalled", "ts": "2026-01-01T00:02:00Z", "scope": "M1", "agent": "test-auditor", "idle_s": 900},
+               {"event": "fence_deny", "ts": "2026-01-01T00:03:00Z", "scope": "T-003", "agent": "implementer", "tool": "bash", "reason": "outside_cwd"},
+               {"event": "job", "ts": "2026-01-01T00:04:00Z", "name": "full-suite", "transition": "start", "duration_s": 0},
+               {"event": "job", "ts": "2026-01-01T00:09:00Z", "name": "full-suite", "transition": "timed_out", "duration_s": 300}]
+        rows = {r["kind"]: r["vars"] for r in db.user_feed([], evs, {})}
+        self.assertEqual(rows["qa_baseline"], {"milestone": "M1", "suite": "fail", "lint": "pass", "typecheck": "na"})
+        self.assertEqual(rows["auditor_stalled"], {"agent": "test-auditor", "milestone": "M1", "idle": 15})
+        self.assertEqual(rows["fence_deny"], {"agent": "implementer", "scope": "T-003", "tool": "bash", "reason": "outside_cwd"})
+        self.assertEqual(rows["job_started"]["name"], "full-suite")
+        self.assertEqual(rows["job_ended"], {"name": "full-suite", "state": "timed_out", "secs": 300})
+
+    def test_jobs_running_and_recently_ended(self):
+        import dev_board as db
+        from unittest import mock
+        now = time.time()
+        rows = [{"name": "old", "state": "passed", "ended_ts": now - 4000, "started_at": "a"},
+                {"name": "red", "state": "failed", "ended_ts": now - 60, "exit_code": 1, "started_at": "b", "command": "x" * 300},
+                {"name": "full-suite", "state": "running", "started_at": "c", "elapsed_s": 120, "timeout_s": 1800, "silent_s": 5, "stalled": False}]
+        with mock.patch.object(db.ds, "jobs_all", return_value=rows):
+            out = db.jobs_data(None)
+        self.assertEqual([j["name"] for j in out], ["full-suite", "red"])
+        self.assertEqual(len(out[1]["command"]), 120)
+        with mock.patch.object(db.ds, "jobs_all", side_effect=OSError):
+            self.assertEqual(db.jobs_data(None), [])
+
+    def test_qa_detail_baseline_and_stalled_auditor(self):
+        import dev_board as db
+        run = {"session": "s1", "started_at": "2026-01-01T00:00:00Z"}
+        evs = [{"event": "qa_baseline", "ts": "2026-01-01T00:01:00Z", "session": "s1", "scope": "M1", "suite": "pass", "lint": "fail", "typecheck": "pass"},
+               {"event": "agent_spawn", "ts": "2026-01-01T00:02:00Z", "session": "s1", "scope": "M1", "agent": "test-auditor"},
+               {"event": "agent_spawn", "ts": "2026-01-01T00:02:00Z", "session": "s1", "scope": "M1", "agent": "code-reviewer"},
+               {"event": "auditor_stalled", "ts": "2026-01-01T00:20:00Z", "session": "s1", "scope": "M1", "agent": "test-auditor", "idle_s": 900}]
+        with tempfile.TemporaryDirectory() as d:
+            out = db.qa_detail(Path(d), "M1", {}, evs, run)
+        self.assertEqual(out["baseline"], {"suite": "pass", "lint": "fail", "typecheck": "pass", "at": "2026-01-01T00:01:00Z"})
+        states = {a["agent"]: a["state"] for a in out["round"]["auditors"]}
+        self.assertEqual(states, {"test-auditor": "stalled", "code-reviewer": "running"})
+
+
 class BoardTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -5713,7 +5713,10 @@ def cmd_qa_baseline(store: Store, a: argparse.Namespace) -> None:
         base["harness"] = {"shots": f".dev/qa/{m}/shots/", "axe": f".dev/qa/{m}/shots/axe.json",
                            "note": "run qa:shots and qa:a11y into these paths (qa §2); hard-floor run reads axe.json"}
     atomic_write(qa / "baseline.json", json.dumps(base, indent=2, ensure_ascii=False) + "\n")
-    store.event("qa_baseline", scope=m, suite=suite["status"], lint=base["lint"]["status"], typecheck=base["typecheck"]["status"])
+    # telemetry takes short tokens only: "n/a" would drop the whole event (it did until 3.36.0), so it is logged as "na"
+    tok = lambda st: "na" if st == "n/a" else st  # noqa: E731
+    store.event("qa_baseline", scope=m, suite=tok(suite["status"]), lint=tok(base["lint"]["status"]),
+                typecheck=tok(base["typecheck"]["status"]))
     print(f"{m} baseline on {sha[:7]}: suite {suite['status']} · lint {base['lint']['status']} · typecheck {base['typecheck']['status']}"
           + (f" · exit_check cmd {sum(r['status'] == 'pass' for r in runs['cmd'])}/{len(runs['cmd'])}"
              f", e2e {sum(r['status'] == 'pass' for r in runs['e2e'])}/{len(runs['e2e'])}" if ec else "")
