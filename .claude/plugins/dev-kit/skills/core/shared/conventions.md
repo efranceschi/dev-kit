@@ -278,7 +278,7 @@ Before any AskUserQuestion, a skill reads `DS get autonomy.pause_policy.<point>.
 | `credentials` | external | a secret the user has not provided | ask · park | ask | ask | park | park |
 | `delete_data` | external | destructive migration, dropping data | ask · preauthorize (`limit.environments`, never production) · park | ask | ask | park | preauthorize dev, test |
 | `public_exposure` | external | push, deploy, publish, open ports | ask · preauthorize (`limit.targets`) · park | ask | ask | park | park |
-| `maintenance_open` | product | queued issues and every milestone closed: opening the maintenance release and milestone (§15) | ask · preauthorize (`limit.severities`: `low`, `medium`) · park | ask | ask | park | park |
+| `maintenance_open` | product | queued issues and every milestone closed: opening the maintenance release and milestone (§15) | ask · preauthorize (`limit.severities`: `low`, `medium`; it also allows `dev_state.py maintenance` in `.claude/settings.local.json`) · park | ask | ask | park | park |
 | `production_deploy` | external | `deploy` to production (§12) | ask · preauthorize (`limit.targets`) · park | ask | ask | park | park |
 
 A `preauthorize` with its limit (a monthly spend cap, the environments where data may be deleted, the deploy targets) is an exception that fits any step. The release approval and the PRD and plan checkpoints (§19) are not pause points: they wait for the user at every step.

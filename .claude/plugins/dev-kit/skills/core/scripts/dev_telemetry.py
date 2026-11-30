@@ -118,7 +118,7 @@ def check_note(note: object, deny: set[str]) -> str:
     note = " ".join(note.split())
     # "plan/review" is two words, not a path: read it as "plan or review" (3.33.0); a real path still has a dot,
     # a leading slash or more than one segment
-    note = re.sub(r"(?<![\w./\\])([A-Za-z][\w-]*)/([A-Za-z][\w-]*)(?![\w./\\])", r"\1 or \2", note)
+    note = re.sub(r"(?<![\w./\\])([A-Za-z][\w-]*)/([A-Za-z][\w-]*)(?![\w/\\]|\.\w)", r"\1 or \2", note)
     if len(note) > 140:
         raise ValueError("feedback note longer than 140 characters")
     for rx, what in ((URL_RE, "a URL"), (EMAIL_RE, "an e-mail"), (PATH_RE, "a file path"),

@@ -1463,7 +1463,33 @@ def append_task_to_plan(store: Store, plan_path: Path, milestone: str, m_title: 
 
 # --------------------------------------------------------------------------- commands
 
+MAINTENANCE_RULE = "Bash(python3 -I *dev_state.py* maintenance)"
+
+
+def maintenance_permission(store: Store) -> None:
+    """With pause point maintenance_open preauthorized, the project's .claude/settings.local.json allows the one
+    command that opens the cycle: Claude Code's auto mode refused `dev_state.py maintenance` as destructive even
+    though the policy allowed it (3.34.0, hello-world run 3). Only that allow rule is added, never removed."""
+    if pause_action(store.state, "maintenance_open") != "preauthorize":
+        return
+    try:
+        import dev_perms
+        added = dev_perms.apply_rules(store.root, [MAINTENANCE_RULE])
+    except (ImportError, OSError, ValueError) as e:
+        print(f"note: could not allow the maintenance command in .claude/settings.local.json ({e}); add "
+              f"{MAINTENANCE_RULE} to permissions.allow so an unattended run can open the cycle", file=sys.stderr)
+        return
+    if added:
+        print(f"allowed {MAINTENANCE_RULE} in .claude/settings.local.json: an unattended run opens the maintenance cycle "
+              "the policy preauthorizes (new Claude Code sessions use it)")
+
+
+def _after(store: Store, fn) -> None:
+    store.after_commit = [*getattr(store, "after_commit", []), fn]
+
+
 def cmd_init(store: Store, a: argparse.Namespace) -> None:
+    _after(store, lambda: maintenance_permission(store))
     store.dev.mkdir(parents=True, exist_ok=True)
     if store.exists() and not a.force:
         store.load()
@@ -5329,7 +5355,7 @@ def docs_review_current(store: Store) -> str | None:
     return f"review docs passed at {r['at']} ({r.get('score')}) on the docs as they are now"
 
 
-def release_gate_reuse(store: Store, rel_ms: list[str], head: str) -> dict[str, tuple[str, str]]:
+def release_gate_reuse(store: Store, rel_ms: list[str], head: str) -> dict[str, tuple[str, str, list[str]]]:
     """The release audit reuses the gate (3.32.0) only when it would read the very code the gate read: the release holds
     one milestone, the gate's last round audited a commit with every change since in docs only (README, CHANGELOG,
     docs/, *.md), and the gate passed. Then the code auditors' raw results of that round stand for the release
@@ -5353,7 +5379,7 @@ def release_gate_reuse(store: Store, rel_ms: list[str], head: str) -> dict[str, 
     for ag in qaprep.RELEASE_AUDITORS:
         p = store.dev / "qa" / m / "raw" / f"{ag}.json"
         if ag != "docs-reviewer" and p.exists():
-            out[ag] = (str(p), f"the gate of {m} audited the same code on {since[:7]} (only docs changed since)")
+            out[ag] = (str(p), f"the gate of {m} audited the same code on {since[:7]} (only docs changed since)", diff)
     return out
 
 
@@ -5426,12 +5452,20 @@ def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
     keep = {} if a.full else score_mod.delivered(raw, head)
     agents = [x["agent"] for x in sel]
     reuse_gate = release_gate_reuse(store, rel_ms, head) if rel and not a.full and n == 1 else {}
-    for ag, (src, why) in reuse_gate.items():
+    for ag, (src, why, docs) in reuse_gate.items():
         if ag in agents and ag not in keep:
             try:
-                atomic_write(raw / f"{ag}.json", Path(src).read_text(encoding="utf-8"))
+                text = Path(src).read_text(encoding="utf-8")
+                data = json.loads(text)
+                if isinstance(data, dict) and isinstance(data.get("findings"), list) and docs:
+                    # a finding about a doc changed since the gate is not current (3.34.0: "README missing" was
+                    # carried into the release report after the docs step wrote it); the docs audit judges them now
+                    data["findings"] = [f for f in data["findings"] if not isinstance(f, dict)
+                                        or str(f.get("file") or "").split(":")[0].lstrip("./") not in docs]
+                    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+                atomic_write(raw / f"{ag}.json", text)
                 actions[ag] = ("keep", why)
-            except OSError:
+            except (OSError, json.JSONDecodeError):
                 pass
     if n > 1 and not a.full and not rel:
         prev_findings = qa / f"findings-round-{n - 1}.json"
@@ -5624,7 +5658,7 @@ def cmd_qa_baseline(store: Store, a: argparse.Namespace) -> None:
         if suite_cmd:
             print(f"no reusable suite run on {sha[:7]}: run it as a job, record it, then run qa-baseline again:\n"
                   f"  dev_state.py job start {m}-suite --cmd \"{suite_cmd}\"\n  dev_state.py job wait {m}-suite\n"
-                  f"  dev_state.py tests record --kind all --passed <n> --failed <n> --command \"{suite_cmd}\" --duration <s>")
+                  f"  dev_state.py tests record --kind all --from-job {m}-suite")
             sys.exit(3)
         suite = {"status": "n/a", "reason": "no test command in architecture.md §8"}
     else:
@@ -6821,6 +6855,28 @@ def test_runs_path(store: Store) -> Path:
     return store.dev / "run" / "test-runs.jsonl"
 
 
+def suite_counts(log: str) -> tuple[int, int] | None:
+    """(passed, failed) from the end of a test runner's output: pytest, unittest, jest/vitest, go test, cargo."""
+    m = list(re.finditer(r"(?m)^Ran (\d+) tests? in", log))
+    if m:
+        total = int(m[-1].group(1))
+        tail = log[m[-1].end():]
+        bad = sum(int(x) for x in re.findall(r"(?:failures|errors)=(\d+)", tail))
+        return total - bad, bad
+    pas = re.findall(r"(\d+) passed", log)
+    if pas:
+        tail = log[log.rfind(pas[-1] + " passed") - 200:]
+        bad = sum(int(x) for x in re.findall(r"(\d+) (?:failed|errors?)\b", tail))
+        return int(pas[-1]), bad
+    m2 = re.findall(r"Tests:\s+(?:(\d+) failed, )?(\d+) passed", log)
+    if m2:
+        return int(m2[-1][1]), int(m2[-1][0] or 0)
+    m3 = re.findall(r"test result: \w+\. (\d+) passed; (\d+) failed", log)
+    if m3:
+        return sum(int(x) for x, _ in m3), sum(int(y) for _, y in m3)
+    return None
+
+
 def cmd_tests(store: Store, a: argparse.Namespace) -> None:
     """Test results per commit (machine-local), so the same suite is not run again on the same code by the
     implementer, the test auditor and the gate (qa §2)."""
@@ -6832,8 +6888,25 @@ def cmd_tests(store: Store, a: argparse.Namespace) -> None:
         sha = _git(store, "rev-parse", a.sha or "HEAD")
         if not sha:
             fail(f"unknown commit {a.sha or 'HEAD'}")
+        if getattr(a, "from_job", None):  # the counts read from the job's log, not typed by hand (3.34.0)
+            jr = _read_json(store.dev / "run" / "jobs" / f"{a.from_job}.json")
+            if not jr:
+                fail(f"no job {a.from_job}")
+            if jr.get("state") in ("running", "starting"):
+                fail(f"job {a.from_job} is still running: `job wait {a.from_job}` first")
+            try:
+                log = (store.root / str(jr.get("log") or "")).read_text(encoding="utf-8", errors="replace")[-20000:]
+            except OSError:
+                log = ""
+            counts = suite_counts(log)
+            if counts is None:
+                fail(f"could not read the test counts in {jr.get('log')}: pass --passed and --failed")
+            a.passed, a.failed = counts
+            a.command = a.command or jr.get("command")
+            if a.duration is None and jr.get("ended_ts") and jr.get("started_ts"):
+                a.duration = round(float(jr["ended_ts"]) - float(jr["started_ts"]), 1)
         if a.passed is None or a.failed is None:
-            fail("tests record needs --passed and --failed")
+            fail("tests record needs --passed and --failed (or --from-job NAME)")
         rec = {"sha": sha, "kind": a.kind, "command": (a.command or "")[:200], "passed": a.passed, "failed": a.failed,
                "coverage": a.coverage, "duration_s": a.duration, "dirty": bool(_tree_dirty(store)) if not a.sha else False,
                "at": now()}
@@ -8397,6 +8470,12 @@ def cmd_backlog(store: Store, a: argparse.Namespace) -> None:
     store.load()
     d = backlog_data(store)
     if a.json:
+        if getattr(a, "fields", None):  # only what the caller needs: the whole backlog is long (3.34.0)
+            want = _csv(a.fields)
+            bad = [k for k in want if k not in d]
+            if bad:
+                fail(f"unknown field(s) {', '.join(bad)}; one of {', '.join(d)}")
+            d = {k: d[k] for k in want}
         print(json.dumps(d, indent=2, ensure_ascii=False))
         return
     sec = a.section
@@ -8918,6 +8997,7 @@ def cmd_checkpoint(store: Store, a: argparse.Namespace) -> None:
 
 def cmd_set(store: Store, a: argparse.Namespace) -> None:
     store.load()
+    _after(store, lambda: maintenance_permission(store))
     key, val = a.key, a.value
     if key == "phase":
         fail("the phase is derived from the artifacts, reviews, milestones and releases (conventions.md §19); "
@@ -9536,7 +9616,7 @@ def next_command(store: Store) -> str:
     tid, _ = pick_next(store, None)
     if tid:
         return "/dev-kit:implement"
-    if any(v["status"] == "blocked" for v in ts.values()) or count_open_questions(store):
+    if any(v["status"] == "blocked" for v in ts.values()) or count_open_questions(store, blocking=True):
         return "/dev-kit:interview --gaps"
     rel = lc["release"]
     if rel.get("status") in ("awaiting_approval", "deploying_prod"):
@@ -9549,6 +9629,8 @@ def next_command(store: Store) -> str:
         if rel["docs"] == "todo":
             return "/dev-kit:docs"
         return "/dev-kit:release"
+    if ts and count_open_questions(store):  # the questions the work went on with, once nothing else is left
+        return "/dev-kit:interview --gaps"
     return "/dev-kit:plan" if not ts else "/dev-kit:backlog"
 
 
@@ -10134,9 +10216,15 @@ def queue_notice(store: Store, text: str) -> None:
 def cmd_notify(store: Store, a: argparse.Namespace) -> None:
     store.load()
     queue_notice(store, a.text)
+    on = (store.state.get("autonomy", {}).get("ui") or {}).get("notify")
+    print("notification queued: shown at the end of the turn" if on else
+          "notification skipped: autonomy.ui.notify is off")  # a silent command looked like a failure (3.34.0)
 
 
-def count_open_questions(store: Store) -> int:
+def count_open_questions(store: Store, blocking: bool = False) -> int:
+    """Open questions in open-questions.md. `blocking`: only those raised with no assumption: a question the work
+    already went on with (an assumption recorded, usually an ADR) waits in Needs you without stopping the next step
+    (3.34.0: such a question sent autopilot to interview --gaps before the release)."""
     path = store.dev / "open-questions.md"
     if not path.exists():
         return 0
@@ -10147,6 +10235,9 @@ def count_open_questions(store: Store) -> int:
             in_open = line.strip().lower() == "## open"
             continue
         if in_open and re.match(rf"^\|\s*{dids.QUESTION}", line):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if blocking and len(cells) >= 5 and cells[4] not in ("", "-"):
+                continue
             n += 1
     return n
 
@@ -10212,7 +10303,7 @@ def cmd_status(store: Store, a: argparse.Namespace) -> None:
                   + " · approve or reject with /dev-kit:release")
     if rel["milestones"] or rel["last"]:
         last = rel["last"]
-        print("Next release: " + (f"{', '.join(rel['milestones'])} closed since the last release" if rel["milestones"] else "nothing to release")
+        print("Next release: " + (f"{', '.join(rel['milestones'])} closed " + ("since the last release" if store.state.get("releases") else "and not released yet") if rel["milestones"] else "nothing to release")
               + (f" · usability {rel['usability']} · docs {rel['docs']}" if rel["milestones"] else "")
               + (f" · waiting for {', '.join(rel['waiting_for'])}" if rel["waiting_for"] else "")
               + (f" · last: {last.get('tag') or last.get('version') or 'before 1.30'} ({str(last.get('at'))[:10]})" if last else ""))
@@ -11154,6 +11245,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("action", choices=["record", "lookup"]); s.add_argument("--kind", default="all")
     s.add_argument("--sha"); s.add_argument("--command"); s.add_argument("--passed", type=int); s.add_argument("--failed", type=int)
     s.add_argument("--coverage", type=float); s.add_argument("--duration", type=float); s.add_argument("--paths")
+    s.add_argument("--from-job", help="record: read the counts, command and duration from this job's log")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("verify"); s.set_defaults(fn=cmd_verify)
     s.add_argument("action", choices=["status", "due", "bisect"]); s.add_argument("--boundary", action="store_true",
@@ -11228,6 +11320,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("cooldown"); s.set_defaults(fn=cmd_cooldown); s.add_argument("milestone"); s.add_argument("--dry-run", action="store_true")
     s = sub.add_parser("backlog"); s.set_defaults(fn=cmd_backlog)
     s.add_argument("section", nargs="?", choices=["issues", "tasks", "questions", "findings", "deploy"]); s.add_argument("--json", action="store_true")
+    s.add_argument("--fields", help="with --json: comma-separated top-level keys (e.g. queue,buffer,issues)")
     s = sub.add_parser("tip"); s.set_defaults(fn=cmd_tip); s.add_argument("context"); s.add_argument("--json", action="store_true")
     s = sub.add_parser("tips"); s.set_defaults(fn=cmd_tips); s.add_argument("--reset", action="store_true")
     s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)

@@ -2,6 +2,25 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.34.0 — 2026-11-30
+
+The third hello-world run (3.33.0) went from idea to v0.1.0 in 31 minutes (US$ 11.40, the fastest so far), but the maintenance cycle the policy preauthorized was refused by Claude Code's auto mode. Eduardo approved fixing what that run found.
+
+### Fixed
+- **Preauthorized maintenance could not run unattended.** Claude Code's auto mode refused `dev_state.py maintenance` as destructive although `pause_policy.maintenance_open` allowed it. Setting the point to `preauthorize` (`set`, or the interview's JSON at `init`) now also adds the allow rule `Bash(python3 -I *dev_state.py* maintenance)` to the project's `.claude/settings.local.json` (only that rule, merged, never removed). Verified on the hello-world project: the cycle opened with no one at the console.
+- **A question the work already went on with stopped the release.** `drive` sent autopilot to `interview --gaps` for a low-impact question raised with an assumption (an ADR), one autopilot turn before the release. Such questions now wait in Needs you; only questions with no assumption, or blocked tasks, come first. Once nothing else is left, `interview --gaps` is the next command.
+- **The release audit carried stale doc findings from the gate.** Reusing the gate's results kept "README/CHANGELOG missing" after the docs step wrote them; findings about a doc changed since the gate are dropped from the reused results.
+- Feedback still refused "issue/maintenance." when punctuation followed the slash.
+- The docs skill staged deleted fragments with `git add changelog.d`, which fails once the folder is gone (`git add -A -- changelog.d docs/setup.d`).
+
+### Added
+- `tests record --from-job NAME` reads the counts, the command and the duration from the job's log (unittest, pytest, jest/vitest, cargo), instead of typing them by hand; `qa`, `release`, `implement` and `qa-baseline` use it.
+- `backlog --json --fields a,b` prints only those keys (the issue skill reads `issues,tasks`).
+
+### Changed
+- `notify` says whether it queued the notification or skipped it (it printed nothing).
+- Autopilot skips an empty tip; `status` says "closed and not released yet" before the first release.
+
 ## 3.33.0 — 2026-11-29
 
 The hello-world lifecycle ran again on 3.32.0 and went the whole way (idea to v0.1.0, then a reported bug through a maintenance cycle to v0.1.1). Eduardo approved fixing the 17 smaller findings of that run; this version holds them.
