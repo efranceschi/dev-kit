@@ -2069,6 +2069,8 @@
       const v = data.reviews[k] || {};
       if (started(v)) rows.push(dodRow(rname(k), v.score ?? null, k === "ux" ? q.min_overall : q.review_min_overall, v.verdict, reviewDocs(k)));
       else pend.push(rname(k));
+      const by = reviewerLine(k);
+      if (by) rows.push(by);
     });
     return h("div", {}, rows.length ? h("div", { class: "list" }, rows) : null,
       pend.length ? h("p", { class: "pending-line", text: tr("Not run yet: {v}", { v: pend.join(", ") }) }) : null,
@@ -2298,8 +2300,25 @@
     const x = stepOf(phase, key);
     const s = x.state;
     const state = s === "skipped" ? "skipped" : ["done", "review", "checkpoint"].includes(s) ? "done" : ["doing", "stale"].includes(s) ? "current" : "todo";
-    return { key, label, sub, state, running: runsAt(`step:${key}`).length > 0, about: STEP_ABOUT[key] || null, run: ["todo", "doing", "stale"].includes(s) ? STEP_CMD[key] : null,
+    return { key, label, sub, state, running: runsAt(`step:${key}`).some((r) => r.skill !== "review"), about: STEP_ABOUT[key] || null, run: ["todo", "doing", "stale"].includes(s) ? STEP_CMD[key] : null,
       detail: () => stepCard(x), ...extra };
+  }
+  /** The open runs of /dev-kit:review on one artifact (prd, design, plan…). */
+  const reviewRuns = (rkey) => skillRuns().filter((r) => r.skill === "review" && r.scope === rkey);
+  /** Who reviewed an artifact in its latest run, in one line under its score: agent, model and effort, time, and its
+   *  state while it is not done (the QA gate lists its auditors the same way). */
+  function reviewerLine(rkey) {
+    const ra = (data.review_agents || {})[rkey];
+    if (!ra || !ra.agents || !ra.agents.length) return null;
+    const kids = [ra.runs > 1 ? tr("Reviewer · run {n}", { n: ra.runs }) : tr("Reviewer"), ": "];
+    ra.agents.forEach((a, i) => {
+      const bits = [a.model ? (a.effort ? `${a.model} / ${a.effort}` : a.model) : null,
+        a.duration_s != null ? dur(a.duration_s) : a.started_at && a.state === "running" ? tr("for {v}", { v: dur((Date.now() - parseT(a.started_at)) / 1000) }) : null,
+        a.state !== "done" ? a.state : null].filter(Boolean);
+      kids.push(i ? ", " : "", h("span", { class: agentDot(a.agent), "aria-hidden": "true" }), " ",
+        h("strong", { text: a.agent, title: roleOf(a.agent).about || null }), bits.map((t) => ` · ${t}`).join(""));
+    });
+    return h("p", { class: "sub reviewer-line" }, ...kids);
   }
   /** The review after a step: current while the step waits for it, with its score against the cut-off. */
   function reviewNode(key, label, steps, rkey, who) {
@@ -2307,10 +2326,13 @@
     const live = sts.filter((s) => s !== "skipped");
     const v = data.reviews[rkey] || {};
     const cut = data.quality.review_min_overall;
+    const runs = reviewRuns(rkey);
+    const ra = (data.review_agents || {})[rkey];
+    const lastBy = ra && ra.agents && ra.agents.length ? ra.agents.map((a) => a.agent).join(", ") : who;
     const state = !live.length ? "skipped" : live.some((s) => s === "review") ? "current" : live.every((s) => ["done", "checkpoint"].includes(s)) ? (v.verdict === "fail" ? "failed" : "done") : "todo";
-    return { key: `review-${rkey}`, label, kind: "", sub: v.score != null ? `${v.score} / ${cut}` : who, state, who, running: runsAt(`step:${steps[steps.length - 1]}`).some((r) => r.skill === "review"),
-      about: tr("A reviewer scores it against the cut-off; a fail sends it back for revision"), run: state === "current" ? STEP_REVIEW_CMD[steps[0]] : null,
-      detail: () => reviewList([rkey], tr("Not run yet.")) };
+    return { key: `review-${rkey}`, rkey, label, kind: "", sub: v.score != null ? `${v.score} / ${cut}` : lastBy, title: lastBy, state, who: lastBy, running: runs.length > 0,
+      agents: looseAgents(runs), about: tr("A reviewer scores it against the cut-off; a fail sends it back for revision"), run: state === "current" ? STEP_REVIEW_CMD[steps[0]] : null,
+      detail: () => h("div", {}, runBanner(runs), reviewList([rkey], tr("Not run yet."))) };
   }
   /** Your confirmation (a checkpoint): current while the review passed and nothing goes on until you confirm. */
   function confirmNode(phase, key, label) {
@@ -2359,7 +2381,7 @@
   function stepDetail(nodes) {
     const here = nodes.find((n) => n.here);
     if (!here) return null;
-    const runs = here.key.startsWith("review-") ? [] : runsAt(`step:${here.key === "uxui" ? "ux" : here.key}`);
+    const runs = here.rkey ? reviewRuns(here.rkey) : runsAt(`step:${here.key === "uxui" ? "ux" : here.key}`).filter((r) => r.skill !== "review");
     const st = here.state === "current" && here.kind === "human" ? "waiting" : here.state;
     return flowDetail(h("span", { class: `fd-word st-${st}` }, here.running ? h("span", { class: "rn-dot", "aria-hidden": "true" }) : null, here.label),
       h("span", { class: "sub", text: NODE_WORD[st] }),

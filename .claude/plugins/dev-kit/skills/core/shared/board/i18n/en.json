@@ -971,7 +971,9 @@
     "every milestone released": "every milestone released",
     "{v} for you": "{v} for you",
     "{v} deferred": "{v} deferred",
-    " · {v} in QA": " · {v} in QA"
+    " · {v} in QA": " · {v} in QA",
+    "Reviewer": "Reviewer",
+    "Reviewer · run {n}": "Reviewer · run {n}"
   },
   "plurals": {
     "agent": {

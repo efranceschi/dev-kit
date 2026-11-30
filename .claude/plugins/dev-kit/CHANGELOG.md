@@ -2,6 +2,18 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.35.0 — 2026-11-30
+
+Eduardo asked why `requirements-reviewer` had no sign on the board. The agent logged its start and end, with model and time, but the board never drew it: the panel under the flow skipped the review steps on purpose, the review nodes had no agent chips (the QA gate has them), and once the score was in nothing said who reviewed.
+
+### Fixed
+- **The reviewer of the PRD, the design and the plan showed nowhere.** While `/dev-kit:review prd|design|plan` runs, its node shows the reviewer's dot, and its details (and the step's line under the flow) show the "Running now" banner with the agent and its time. The PRD and plan step nodes no longer pulse while only their review runs.
+- The node keeps the reviewer's name in its tooltip after the score replaces it.
+
+### Added
+- `review_agents` in the board data (`dev_board.py`): for each review scope (prd, design, plan, docs, ux), the agents of its latest run from telemetry (state, model, effort, start, duration, findings) and how many runs it had.
+- Under each review score (Conception › Reviews, Plan review, Stable › Checks and the review's details): "Reviewer: requirements-reviewer · opus / high · 3m", with "run N" after a re-review and the state while it is not done.
+
 ## 3.34.0 — 2026-11-30
 
 The third hello-world run (3.33.0) went from idea to v0.1.0 in 31 minutes (US$ 11.40, the fastest so far), but the maintenance cycle the policy preauthorized was refused by Claude Code's auto mode. Eduardo approved fixing what that run found.

@@ -905,6 +905,49 @@ def qa_detail(dev: Path, m: str, info: dict, events: list[dict], run: dict | Non
     return out
 
 
+# The reviews of /dev-kit:review and the agent each one spawns (skills/review/SKILL.md).
+REVIEW_SCOPES = ("prd", "design", "plan", "docs", "ux")
+REVIEW_AGENTS = {"requirements-reviewer", "design-reviewer", "docs-reviewer", "usability-auditor"}
+
+
+def review_agents(events: list[dict]) -> dict:
+    """Who reviewed each artifact (/dev-kit:review prd|design|plan|docs|ux): the agents of its latest run, with
+    model, effort, state, time and findings, and how many runs it had. The QA gate lists its auditors the same way;
+    without this the reviewer of the PRD and of the plan showed nowhere once its score was in."""
+    out: dict[str, dict] = {}
+    for e in events:
+        ev, sc = e.get("event"), e.get("scope")
+        if sc not in REVIEW_SCOPES:
+            continue
+        if ev == "skill_start" and e.get("skill") == "review":
+            prev = out.get(sc) or {}
+            out[sc] = {"runs": prev.get("runs", 0) + 1, "started_at": e.get("ts"), "ended_at": None, "agents": {}}
+        elif ev == "skill_end" and e.get("skill") == "review" and sc in out:
+            out[sc]["ended_at"] = e.get("ts")
+        elif ev in ("agent_spawn", "agent_end") and (e.get("skill") == "review" or _short(e.get("agent")) in REVIEW_AGENTS):
+            a = _short(e.get("agent"))
+            if a not in REVIEW_AGENTS:
+                continue
+            run = out.setdefault(sc, {"runs": 1, "started_at": e.get("ts"), "ended_at": None, "agents": {}})
+            x = run["agents"].setdefault(a, {"agent": a, "state": "running", "model": None, "effort": None, "started_at": None,
+                                             "duration_s": None, "findings": None})
+            if ev == "agent_spawn":  # a hook and the skill may both log the same start: the first one counts
+                if x["state"] != "running" or not x["started_at"]:
+                    x.update(state="running", started_at=e.get("ts"), duration_s=None, findings=None)
+            else:
+                x.update(state="done" if e.get("status") in (None, "ok", "done") else str(e.get("status")),
+                         duration_s=e.get("duration_s"), findings=e.get("findings") or x["findings"])
+            x["model"] = e.get("model") or x["model"]
+            x["effort"] = e.get("effort") or x["effort"]
+    for run in out.values():
+        if run["ended_at"]:  # the run ended: an agent whose end was never logged is not running any more
+            for x in run["agents"].values():
+                if x["state"] == "running":
+                    x["state"] = "ended"
+        run["agents"] = list(run["agents"].values())
+    return out
+
+
 def _findings_text(c: object) -> str:
     if not isinstance(c, dict):
         return ""
@@ -1117,7 +1160,7 @@ def build_state(root: Path, board: dict | None = None) -> dict:
         "current_milestone": ds.current_milestone(store),
         "next": {"task": nxt, "reason": why, "command": ds.next_command(store)},
         "milestones": milestones, "tasks": tasks,
-        "reviews": s.get("reviews") or {},
+        "reviews": s.get("reviews") or {}, "review_agents": review_agents(events),
         "quality": ds.quality_cfg(store),
         "lifecycle": lifecycle(s.get("autonomy") or {}),
         "backlog": backlog,

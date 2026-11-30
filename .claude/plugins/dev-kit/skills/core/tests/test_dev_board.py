@@ -109,6 +109,37 @@ class CodeIdTest(unittest.TestCase):
             self.assertNotEqual(before, db.code_id())
 
 
+class ReviewAgentsTest(unittest.TestCase):
+    """The reviewer of each /dev-kit:review run (requirements-reviewer for prd and plan) reaches the board."""
+    def ev(self, event, ts, **kw):
+        return {"event": event, "ts": f"2026-01-01T00:{ts:02d}:00Z", **kw}
+
+    def test_latest_run_per_scope_with_model_and_time(self):
+        sys.path.insert(0, str(BOARD.parent))
+        import dev_board as db
+        evs = [self.ev("skill_start", 0, skill="review", scope="prd"),
+               self.ev("agent_spawn", 1, skill="review", scope="prd", agent="requirements-reviewer", model="opus", effort="high"),
+               self.ev("agent_spawn", 1, skill="review", scope="prd", agent="dev-kit:requirements-reviewer"),  # hook duplicate
+               self.ev("agent_end", 3, skill="review", scope="prd", agent="requirements-reviewer", status="ok", duration_s=120.0),
+               self.ev("skill_end", 4, skill="review", scope="prd"),
+               self.ev("skill_start", 5, skill="review", scope="prd"),
+               self.ev("agent_spawn", 6, skill="review", scope="prd", agent="requirements-reviewer", model="sonnet"),
+               self.ev("skill_start", 7, skill="review", scope="plan"),
+               self.ev("agent_spawn", 8, skill="review", scope="plan", agent="requirements-reviewer", model="opus"),
+               self.ev("skill_end", 9, skill="review", scope="plan"),
+               self.ev("agent_spawn", 9, skill="qa", scope="M1", agent="code-reviewer")]
+        out = db.review_agents(evs)
+        self.assertEqual(set(out), {"prd", "plan"})
+        prd = out["prd"]
+        self.assertEqual(prd["runs"], 2)
+        self.assertEqual(prd["agents"], [{"agent": "requirements-reviewer", "state": "running", "model": "sonnet", "effort": None,
+                                          "started_at": "2026-01-01T00:06:00Z", "duration_s": None, "findings": None}])
+        # the plan run ended without the agent's end: it is no longer shown as running
+        self.assertEqual(out["plan"]["agents"][0]["state"], "ended")
+        first = db.review_agents(evs[:5])["prd"]["agents"][0]
+        self.assertEqual((first["state"], first["model"], first["effort"], first["duration_s"]), ("done", "opus", "high", 120.0))
+
+
 class BoardTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
