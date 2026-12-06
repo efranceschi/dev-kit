@@ -2,6 +2,19 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.38.0 — 2026-12-06
+
+Eduardo found development slow and asked whether testing at every round was worth it. We measured it: one 12-task project, planned once, built three ways on his Mac (full suite per batch, per milestone, and a prototype with lean tests). Running the full suite cost 3 to 8 seconds over the whole build, and 58% fewer tests saved no time; the time goes to QA rounds, document reviews and coordination. The runs also hit a bug that looped the autopilot. So this version fixes the bug and adds a faster pace that lightens gates and reviews, never the tests.
+
+### Fixed
+- **A milestone built ahead was audited on the wrong code.** While R1 waited for approval, M2 was built on `dev-kit/R2`, but `qa M2` audited the main checkout, which has none of its code: the score fell to 59-75, the gate stayed pending and `status --next` offered `qa M2` again on every autopilot run (5 wasted runs per project). Now `status --next` does not offer the QA of a milestone whose branch still waits, and `qa-plan`/`qa-baseline` refuse it with the reason, or integrate the branch first once it may join.
+- **The release never integrated the release built ahead.** The release step left `dev-kit/R<n+1>` on its branch. `release-record` now integrates it by itself and prints the result.
+- **Integrating a branch ahead always conflicted on `.dev/`.** Each task commit on the branch carries a stale copy of `.dev/`, so the rebase conflicted on the state, or silently replaced it. `pipeline integrate` now replays the branch one task commit at a time without its `.dev/` files (the main checkout's state is the one record), keeps one commit per task for bisect, records the new SHAs on the tasks, and works in the branch's worktree or a scratch one, so the main checkout is untouched until the fast-forward. A conflict outside `.dev/` still changes nothing and becomes a question.
+- **A task built ahead edited `CHANGELOG.md`** (allowed when the plan lists it), which conflicts with the release before it rewriting the file's top. `land` now refuses it on `dev-kit/R<n>`: the entry goes to `changelog.d/T-xxx.md`.
+
+### Added
+- **`autonomy.pace`: `standard` (default) or `fast`** (`conventions.md` §18, `/dev-kit:settings` "go faster while building"). `fast` keeps every test (test-first per task, affected tests, lint and type-check on every merge, the full suite per `autonomy.verify`) and the release audit (full sweep, standard cut-offs). It lightens what the release audit repeats anyway: a milestone gate leaves `ops-reviewer`, `data-reviewer`, `deps-auditor` and `performance-auditor` to the release audit and runs `spec-tracer` on sonnet / high (`qa-plan`; `--full` keeps everything), and a document review stops at the first round with no critical or high finding, at most 2 rounds.
+
 ## 3.36.0 — 2026-11-30
 
 After 3.35.0 Eduardo asked for a sweep of what Claude Code's terminal shows and the board does not, and for all of it to reach the board.

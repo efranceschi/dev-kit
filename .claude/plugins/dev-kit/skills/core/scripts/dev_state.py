@@ -241,6 +241,11 @@ DEFAULT_AUTONOMY = {
     # Cheap checks at the end of each task (conventions.md §7): ui = copy and static a11y agents on tasks that touch
     # UI files (copy on sonnet, a11y on haiku) | all = also on other tasks with user-facing strings | off = implementer self-check only.
     "task_checks": "ui",
+    # Pace of the milestone gates and document reviews (conventions.md §18): standard | fast. fast keeps every test of
+    # every task and the release audit as they are; it only lightens what the release audit repeats anyway: milestone
+    # gates run the core auditors (code, security, tests, spec; plus a11y, visual and copy on UI), spec-tracer there on
+    # sonnet / high, and a document review stops at the first round with no critical or high finding (at most 2 rounds).
+    "pace": "standard",
     # Incremental work (conventions.md §18): reuse verified units whose inputs did not change. spot_check_pct of the
     # reused units is re-verified each round; full_on_last_gate turns the cache off for the last milestone gate.
     "incremental": {"enabled": True, "spot_check_pct": 10, "full_on_last_gate": False},
@@ -368,6 +373,7 @@ LIMIT_KEYS = {"paid_services": "max_monthly", "delete_data": "environments", "pu
 PROD_NAMES = {"prod", "production", "prd", "live"}
 ON_PARK = ("stop_when_idle", "stop_first")
 TASK_CHECKS = ("ui", "all", "off")
+PACES = ("standard", "fast")
 FULL_SUITE_MODES = ("per_task", "per_batch", "per_milestone")
 UNATTENDED_PAUSE_POLICY = {
     "paid_services": {"action": "park"},
@@ -645,6 +651,9 @@ def check_autonomy_field(field: str, val: object) -> object:
         for k in ("enabled", "full_on_last_gate"):
             if k in val and not isinstance(val[k], bool):
                 fail(f"autonomy.incremental.{k} must be true or false")
+    elif field == "pace":
+        if val not in PACES:
+            fail(f"autonomy.pace must be one of {', '.join(PACES)}")
     elif field == "task_checks":
         if val not in TASK_CHECKS:
             fail(f"autonomy.task_checks must be one of {', '.join(TASK_CHECKS)}")
@@ -3000,6 +3009,41 @@ def ahead_tasks(store: Store, branch: str | None = None) -> dict:
     return {k: v for k, v in store.tasks().items() if v.get("branch") and (branch is None or v["branch"] == branch)}
 
 
+def awaiting_integration(store: Store, m: str) -> dict | None:
+    """A milestone built ahead whose branch is not on the main branch yet: {branch, waits_for, ready}. Its code is only
+    on that branch, so its QA cannot run on the main checkout (3.38.0: qa M2 audited main without M2's code and the
+    autopilot looped on it). ready = what the branch waited for is released (R) or gated (M), so it can integrate."""
+    own = [v for v in store.tasks().values() if v["milestone"] == m and v.get("branch") and not v.get("integrated")
+           and v["status"] != "dropped"]
+    if not own:
+        return None
+    br = sorted({v["branch"] for v in own})[0]
+    waits = sorted({v.get("ahead_of") for v in own if v.get("ahead_of")})
+    if br.split("/", 1)[-1].startswith("R"):
+        ready = all(release_status(store, r)["status"] == "released" for r in waits)
+    else:
+        ready = all((store.milestones().get(x) or {}).get("gate") in ("passed", "skipped") for x in waits)
+    return {"branch": br, "waits_for": waits, "ready": ready}
+
+
+def integrate_for_qa(store: Store, m: str) -> str | None:
+    """Before a milestone's QA: integrate the branch it was built ahead on, when it may be. Returns why QA cannot run
+    yet (it waits for a release or a gate, or the rebase conflicts), or None when the code is on the main checkout."""
+    aw = awaiting_integration(store, m)
+    if not aw:
+        return None
+    if not aw["ready"]:
+        return (f"{m} was built ahead on {aw['branch']}, which waits for {', '.join(aw['waits_for'])}: its QA runs after "
+                f"that ({'the release integrates it' if aw['branch'].split('/', 1)[-1].startswith('R') else 'its gate integrates it'})")
+    out, err = _sub(store, cmd_pipeline, argparse.Namespace(action="integrate", branch=aw["branch"], json=False))
+    store.load()
+    if err or awaiting_integration(store, m):
+        store.exit_code = 0
+        return f"{aw['branch']} could not be integrated before the QA of {m}: {(err or out).strip()[:300]}"
+    print(out.strip(), file=sys.stderr)  # stdout stays the command's own output (--json)
+    return None
+
+
 def send_back_ahead(store: Store, m: str, files: list[str], why: str) -> list[str]:
     """A fix in milestone m that touches a file of a task run ahead of it: that task goes back to todo (its work stays on
     the branch to reuse) and is redone after m's gate (§19)."""
@@ -3079,6 +3123,74 @@ def baseline_commit(store: Store, branch: str) -> str | None:
     return sha
 
 
+def replay_on_main(store: Store, br: str, main: str, wt: Path) -> tuple[subprocess.CompletedProcess, dict]:
+    """Rebase a branch built ahead on the main branch, one commit at a time, keeping each task's own commit (bisect needs
+    them) and never its .dev/ files: the main checkout's state is the one record and a branch's .dev/ only a stale copy
+    of it, which used to conflict on every integration or, worse, overwrite the state (3.38.0). Works in the branch's
+    worktree, or in a scratch one, so the main checkout (dirty .dev/ files included) is untouched until the fast-forward.
+    Returns (result, {old sha: new sha}); on a conflict outside .dev/ nothing is changed."""
+    def git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    base = _git(store, "merge-base", main, br)
+    commits = (_git(store, "rev-list", "--reverse", "--no-merges", f"{base}..{br}") or "").split() if base else []
+    old_head = _git(store, "rev-parse", br)
+    _git(store, "worktree", "prune")
+    scratch = None
+    if wt.exists() and git(wt, "rev-parse", "--git-dir").returncode == 0:
+        work = wt
+        r = git(work, "checkout", "-q", "--detach", main)
+    else:
+        scratch = work = store.dev / "run" / "worktrees" / f"integrate-{br.replace('/', '-')}"
+        if scratch.exists():
+            shutil.rmtree(scratch, ignore_errors=True)
+            _git(store, "worktree", "prune")
+        r = git(store.root, "worktree", "add", "-q", "--detach", str(scratch), main)
+    if r.returncode != 0:
+        return r, {}
+    shas: dict = {}
+    fail_r = None
+    for c in commits:
+        r = git(work, "cherry-pick", "--no-commit", c)
+        unmerged = [ln[3:].strip() for ln in git(work, "status", "--porcelain").stdout.splitlines() if ln[:2] in UNMERGED]
+        if r.returncode != 0 and any(not f.startswith(".dev/") for f in unmerged):
+            fail_r = subprocess.CompletedProcess([], 1, "", f"{c[:7]} conflicts on "
+                                                 + ", ".join(f for f in unmerged if not f.startswith(".dev/")))
+            break
+        git(work, "reset", "-q", "HEAD", "--", ".dev")  # drop the branch's copy of .dev/, conflicts included
+        git(work, "checkout", "HEAD", "--", ".dev")
+        git(work, "clean", "-fdq", "--", ".dev")
+        git(work, "cherry-pick", "--quit")
+        if not git(work, "diff", "--cached", "--name-only").stdout.strip():
+            shas[c] = git(work, "rev-parse", "HEAD").stdout.strip()  # only .dev/ changes: nothing to keep
+            continue
+        cr = git(work, "commit", "-q", "--no-verify", "-C", c)
+        if cr.returncode != 0:
+            fail_r = cr
+            break
+        shas[c] = git(work, "rev-parse", "HEAD").stdout.strip()
+    if fail_r is not None:
+        git(work, "cherry-pick", "--abort")
+        git(work, "reset", "-q", "--hard")
+        if scratch is not None:
+            git(store.root, "worktree", "remove", "--force", str(scratch))
+        else:
+            git(work, "checkout", "-q", br)
+        return fail_r, {}
+    new_head = git(work, "rev-parse", "HEAD").stdout.strip()
+    if scratch is not None:
+        git(store.root, "worktree", "remove", "--force", str(scratch))
+        r = git(store.root, "branch", "-f", br, new_head)
+    else:
+        r = git(work, "checkout", "-q", "-B", br, new_head)
+    if r.returncode != 0:
+        _git(store, "branch", "-f", br, old_head or br)
+        return r, {}
+    return subprocess.CompletedProcess([], 0, "", ""), shas
+
+
+UNMERGED = ("UU", "AA", "DU", "UD", "AU", "UA", "DD")
+
+
 def cmd_pipeline(store: Store, a: argparse.Namespace) -> None:
     """status [--json] | worktree BRANCH (create or show the worktree of a branch ahead) | integrate BRANCH (rebase it on
     the main branch once what it waited for is released or gated, then fast-forward the main branch to it)."""
@@ -3136,22 +3248,15 @@ def cmd_pipeline(store: Store, a: argparse.Namespace) -> None:
     if _git(store, "rev-parse", "--verify", "--quiet", f"refs/heads/{br}") is None:
         fail(f"no branch {br}")
     old_base = _git(store, "merge-base", main, br)
-    cwd = wt if wt.exists() else store.root
-    if wt.exists():
-        r = subprocess.run(["git", "-C", str(wt), "rebase", main], capture_output=True, text=True)
-    else:
-        r = subprocess.run(["git", "-C", str(store.root), "rebase", main, br], capture_output=True, text=True)
+    r, shas = replay_on_main(store, br, main, wt)
     if r.returncode != 0:
-        subprocess.run(["git", "-C", str(cwd), "rebase", "--abort"], capture_output=True, text=True)
-        if not wt.exists():
-            subprocess.run(["git", "-C", str(store.root), "checkout", "-q", main], capture_output=True, text=True)
         with contextlib.redirect_stdout(io.StringIO()) as buf:
             cmd_add_question(store, argparse.Namespace(
                 text=f"Rebasing {br} on {main} conflicts: resolve it by hand, or redo its tasks on {main}?", skill="implement",
                 assumption="redo its tasks on the main branch", impact="the work ahead may be lost if redone",
                 options="resolve by hand|redo the tasks", recommended="resolve by hand"))
         tel.safe_emit(store.dev, "error", {"code": "merge_conflict"})
-        print(f"conflict rebasing {br} on {main}: {buf.getvalue().strip()} in Needs you; nothing was changed")
+        print(f"conflict rebasing {br} on {main} ({(r.stderr or '').strip()[:200]}): {buf.getvalue().strip()} in Needs you; nothing was changed")
         store.event("pipeline", transition="conflict")
         store.exit_code = 1
         return
@@ -3173,6 +3278,8 @@ def cmd_pipeline(store: Store, a: argparse.Namespace) -> None:
         merged = False
     for v in ahead_tasks(store, br).values():
         v["integrated"] = now()
+        if v.get("commit") in shas:  # the task's commit was replayed on the main branch: record the new sha
+            v["commit"] = shas[v["commit"]]
     store.save()
     store.log(f"pipeline integrate {br} on {main}" + (f": {len(changed)} files changed below it" if changed else ""))
     store.event("pipeline", transition="integrate", requalify=len(requal))
@@ -4944,7 +5051,10 @@ def cmd_land(store: Store, a: argparse.Namespace) -> None:
     staged = [x for x in (_gitc(target, "diff", "--cached", "--name-only").stdout or "").splitlines() if x.strip()]
     # a shared file the plan lists among the task's files is the task's own work (3.32.0): no --allow-shared needed
     planned = {str(f).strip().lstrip("./").rstrip("/") for f in t.get("files") or []}
-    shared = [x for x in staged if x in ("CHANGELOG.md", "README.md") and x not in planned]
+    # a task built ahead (dev-kit/R<n>) never edits CHANGELOG.md: the release before it rewrites that file's top, so the
+    # branch could not rebase (3.38.0); its entry goes in changelog.d/, which the next release assembles
+    shared = [x for x in staged if x in ("CHANGELOG.md", "README.md")
+              and (x not in planned or (x == "CHANGELOG.md" and str(t.get("branch") or "").startswith("dev-kit/R")))]
     if shared and not a.allow_shared:
         stop(6, f"land {a.task}: the task edited {', '.join(shared)}; its entry belongs in changelog.d/{a.task}.md "
                 f"(setup notes in docs/setup.d/{a.task}.md). Move it in the worktree and run land again (--allow-shared when the task is about that file)")
@@ -5174,6 +5284,15 @@ def cmd_add_question(store: Store, a: argparse.Namespace) -> None:
     store.save()
     store.log(f"add-question {qid} ({a.skill or '-'}): {a.text}")
     print(qid)
+
+
+def pace(store: Store) -> str:
+    """autonomy.pace (conventions.md §18): standard | fast."""
+    return (store.state.get("autonomy") or {}).get("pace") or "standard"
+
+
+# Auditors a milestone gate leaves to the release audit with pace fast: the release audit runs each of them anyway.
+FAST_GATE_SKIPS = ("ops-reviewer", "data-reviewer", "deps-auditor", "performance-auditor")
 
 
 def quality_cfg(store: Store) -> dict:
@@ -5410,6 +5529,10 @@ def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
         ms = store.milestones().get(m)
         if ms is None:
             fail(f"unknown milestone {m}")
+        why_not = integrate_for_qa(store, m)
+        if why_not:
+            fail(why_not)
+        ms = store.milestones().get(m)
     n = a.round or int(ms.get("qa_runs") or 0) + 1
     head = _git(store, "rev-parse", "HEAD")
     if not head:
@@ -5440,6 +5563,10 @@ def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
                                          only=_csv(a.only) or None)
         except ValueError as e:
             fail(str(e))
+        if pace(store) == "fast" and not a.only and not a.full:
+            skipped += [{"agent": x["agent"], "why": "pace fast: the release audit covers it"} for x in sel
+                        if x["agent"] in FAST_GATE_SKIPS]
+            sel = [x for x in sel if x["agent"] not in FAST_GATE_SKIPS]
     qa = store.dev / "qa" / m
     raw = qa / "raw"
     (qa / "plans").mkdir(parents=True, exist_ok=True)
@@ -5499,6 +5626,8 @@ def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
             model, effort = r["final_model"], r["final_effort"]
         except Exception:  # noqa: BLE001
             model, effort = risk.AGENT_BASE.get(ag, "sonnet/medium").split("/")
+        if ag == "spec-tracer" and not rel and pace(store) == "fast" and not a.full:
+            model, effort = "sonnet", "high"  # the release audit runs it on opus / high
         row = {"agent": ag, "dimension": dim, "why": x["why"], "action": act, "action_why": why_act, "model": model,
                "effort": effort, "heavy": ag in qaprep.HEAVY, "start": "after_baseline" if ag in qaprep.ENVIRONMENT else "now",
                "output": f".dev/qa/{m}/raw/{ag}.json", "files_review": [], "reused": 0, "spot": 0}
@@ -5647,6 +5776,10 @@ def cmd_qa_baseline(store: Store, a: argparse.Namespace) -> None:
     ms = {} if m == "release" else store.milestones().get(m)
     if ms is None:
         fail(f"unknown milestone {m} (or `release` for the release audit)")
+    if m != "release":
+        why_not = integrate_for_qa(store, m)
+        if why_not:
+            fail(why_not)
     sha = _git(store, "rev-parse", "HEAD")
     if not sha:
         fail("qa-baseline needs a git repository with at least one commit")
@@ -9080,7 +9213,7 @@ def cmd_set(store: Store, a: argparse.Namespace) -> None:
             base = _copy(auto.get(top) or DEFAULT_AUTONOMY.get(top) or {})
             store_autonomy_object(auto, top, merge_quality(base, parsed) if top == "quality" else {**base, **parsed})
         else:
-            auto[field] = check_autonomy_field(field, val if field in ("commit_style", "tips", "on_park", "task_checks") else parsed)
+            auto[field] = check_autonomy_field(field, val if field in ("commit_style", "tips", "on_park", "task_checks", "pace") else parsed)
         if top == "model_policy":  # the escalation mode set by hand is the user's exception over the presence step
             set_presence_overrides(store.state, {"model_escalation": auto["model_policy"].get("mode", "ask")})
     elif key.startswith("stack."):
@@ -9614,6 +9747,9 @@ def next_command(store: Store) -> str:
         live = gate_tasks(store, m)
         if live and store.milestones()[m].get("gate", "pending") == "pending":
             if all(v["status"] == "done" for v in live):
+                aw = awaiting_integration(store, m)
+                if aw and not aw["ready"]:
+                    continue  # built ahead: its QA waits for the release or gate its branch waits for
                 return f"/dev-kit:qa {m}"
             break
     tid, _ = pick_next(store, None)
@@ -9888,6 +10024,17 @@ def archive_release_qa(store: Store, rid: str) -> None:
     print(f"release audit kept in {dst.relative_to(store.root)}")
 
 
+def integrate_after_release(store: Store, rid: str) -> None:
+    """Once R<n> is recorded, the next release built ahead on dev-kit/R<n+1> joins the main branch (§19), so its
+    milestones' QA runs on their code (3.38.0: the release step left it on its branch and `qa M<n>` audited main)."""
+    store.load()
+    for br in sorted({v["branch"] for v in ahead_tasks(store).values() if not v.get("integrated")
+                      and v.get("ahead_of") == rid and v["branch"].split("/", 1)[-1].startswith("R")}):
+        out, err = _sub(store, cmd_pipeline, argparse.Namespace(action="integrate", branch=br, json=False))
+        store.load()
+        print((err or out).strip() or f"{br}: integrate it with dev_state.py pipeline integrate {br}")
+
+
 def commit_release_record(store: Store, rel: dict) -> None:
     """The record of a release (state, log, flow.json) is written after the release commit and its tag, so it used to
     be left uncommitted and the tag's successor never said the project was released (3.33.0). Commit only `.dev/`,
@@ -9964,6 +10111,8 @@ def cmd_release_record(store: Store, a: argparse.Namespace) -> None:
     hooks = [lambda: archive_release_qa(store, rid)] if rid else []
     if not getattr(a, "no_commit", False):
         hooks.append(lambda: commit_release_record(store, rel))
+        if rid:
+            hooks.append(lambda: integrate_after_release(store, rid))
     store.after_commit = hooks
     store.log(f"release {rel['version']} ({rel['tag']}): {', '.join(names) or 'hotfix ' + str(a.hotfix)}")
     print(f"release {rel['version']} recorded ({rel['tag']}): {', '.join(names) or 'hotfix ' + a.hotfix} · phase {phase_label(store)}")
