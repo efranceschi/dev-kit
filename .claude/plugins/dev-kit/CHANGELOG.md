@@ -2,6 +2,11 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.38.1 — 2026-12-06
+
+### Removed
+- **`autonomy.pace`.** A second measurement on the same 12-task project, two runs per mode, found `fast` slower and dearer than `standard` (45.9 against 37.2 min, US$ 15.70 against 12.60 on average): the implementers took the same time, and the auditors and reviewers more, since what a gate stops checking comes back as extra rounds later. The setting, its gate and review rules and its docs are gone; a state that has it drops it on load. The 3.38.0 fixes stay: in all four runs both releases shipped without the autopilot looping, and each milestone built ahead was audited on its own code.
+
 ## 3.38.0 — 2026-12-06
 
 Eduardo found development slow and asked whether testing at every round was worth it. We measured it: one 12-task project, planned once, built three ways on his Mac (full suite per batch, per milestone, and a prototype with lean tests). Running the full suite cost 3 to 8 seconds over the whole build, and 58% fewer tests saved no time; the time goes to QA rounds, document reviews and coordination. The runs also hit a bug that looped the autopilot. So this version fixes the bug and adds a faster pace that lightens gates and reviews, never the tests.

@@ -1,5 +1,5 @@
 """3.38.0: a milestone built ahead waits for its release before QA, integrates without .dev/ conflicts, keeps one
-commit per task; autonomy.pace fast lightens milestone gates and document reviews, never the release or the tests."""
+commit per task. (autonomy.pace was removed in 3.38.1: measured slower, it is dropped from old states.)"""
 from __future__ import annotations
 
 import json
@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_v3_flow import CORE, Base  # noqa: E402
+from test_v3_flow import Base  # noqa: E402
 
 
 class TestAheadMilestoneQA(Base):
@@ -83,51 +83,13 @@ class TestAheadMilestoneQA(Base):
         self.assertEqual(self.git("worktree", "list").count("integrate-"), 0)
 
 
-class TestPaceFast(Base):
-    def test_setting(self) -> None:
-        self.assertEqual(self.state()["autonomy"]["pace"], "standard")
-        self.ds("set", "autonomy.pace", "fast")
-        self.assertEqual(self.state()["autonomy"]["pace"], "fast")
-        self.ds("set", "autonomy.pace", "draft", expect=1)
-
-    def plan(self, *extra: str) -> dict:
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.email", "t@t")
-        self.git("config", "user.name", "t")
-        self.git("add", "-A")
-        self.git("commit", "-qm", "base")
-        self.ds("start", "T-001")
-        (self.root / "src").mkdir()
-        (self.root / "src" / "catalog.py").write_text("x = 1\n", encoding="utf-8")
-        (self.root / "requirements.txt").write_text("requests\n", encoding="utf-8")
-        self.git("add", "-A")
-        self.git("commit", "-qm", "[T-001] feat: catalog")
-        self.ds("done", "T-001", "--commit", self.git("rev-parse", "HEAD"))
-        return json.loads(self.ds("qa-plan", "M1", "--json", *extra).stdout)
-
-    def test_fast_gate_runs_the_core_auditors_and_spec_tracer_on_sonnet(self) -> None:
-        self.ds("set", "autonomy.pace", "fast")
-        p = self.plan()
-        agents = {r["agent"]: r for r in p["auditors"]}
-        for a in ("code-reviewer", "security-auditor", "test-auditor", "spec-tracer"):
-            self.assertIn(a, agents)
-        for a in ("ops-reviewer", "deps-auditor"):
-            self.assertNotIn(a, agents)
-            self.assertIn({"agent": a, "why": "pace fast: the release audit covers it"}, p["skipped"])
-        self.assertEqual((agents["spec-tracer"]["model"], agents["spec-tracer"]["effort"]), ("sonnet", "high"))
-
-    def test_standard_and_full_keep_every_auditor(self) -> None:
-        p = self.plan()
-        agents = {r["agent"] for r in p["auditors"]}
-        self.assertTrue({"ops-reviewer", "deps-auditor"} <= agents)
-        self.ds("set", "autonomy.pace", "fast")
-        p = json.loads(self.ds("qa-plan", "M1", "--json", "--full").stdout)
-        self.assertIn("ops-reviewer", {r["agent"] for r in p["auditors"]})
-
-    def test_skills_say_it(self) -> None:
-        review = (CORE.parent / "review" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("autonomy.pace", review)
-        self.assertIn("autonomy.pace", (CORE.parent / "qa" / "SKILL.md").read_text(encoding="utf-8"))
+class TestPaceRemoved(Base):
+    def test_an_old_pace_setting_is_dropped(self) -> None:
+        st = self.state()
+        st["autonomy"]["pace"] = "fast"
+        (self.dev / "state.json").write_text(json.dumps(st), encoding="utf-8")
+        self.ds("set", "autonomy.tips", "on")
+        self.assertNotIn("pace", self.state()["autonomy"])
 
 
 if __name__ == "__main__":

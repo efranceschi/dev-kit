@@ -31,7 +31,6 @@ Stored in `.dev/state.json` under `autonomy`. Set by `interview` (block 9); chan
   "production": {"when": "none", "method": null, "host": null, "targets": [], "smoke": [], "prerequisites": []},
   "tips": "on",
   "task_checks": "ui",
-  "pace": "standard",
   "verify": {"full_suite": "per_batch", "batch_size": 4}
 }
 ```

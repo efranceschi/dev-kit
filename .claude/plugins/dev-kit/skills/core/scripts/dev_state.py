@@ -241,11 +241,6 @@ DEFAULT_AUTONOMY = {
     # Cheap checks at the end of each task (conventions.md §7): ui = copy and static a11y agents on tasks that touch
     # UI files (copy on sonnet, a11y on haiku) | all = also on other tasks with user-facing strings | off = implementer self-check only.
     "task_checks": "ui",
-    # Pace of the milestone gates and document reviews (conventions.md §18): standard | fast. fast keeps every test of
-    # every task and the release audit as they are; it only lightens what the release audit repeats anyway: milestone
-    # gates run the core auditors (code, security, tests, spec; plus a11y, visual and copy on UI), spec-tracer there on
-    # sonnet / high, and a document review stops at the first round with no critical or high finding (at most 2 rounds).
-    "pace": "standard",
     # Incremental work (conventions.md §18): reuse verified units whose inputs did not change. spot_check_pct of the
     # reused units is re-verified each round; full_on_last_gate turns the cache off for the last milestone gate.
     "incremental": {"enabled": True, "spot_check_pct": 10, "full_on_last_gate": False},
@@ -373,7 +368,6 @@ LIMIT_KEYS = {"paid_services": "max_monthly", "delete_data": "environments", "pu
 PROD_NAMES = {"prod", "production", "prd", "live"}
 ON_PARK = ("stop_when_idle", "stop_first")
 TASK_CHECKS = ("ui", "all", "off")
-PACES = ("standard", "fast")
 FULL_SUITE_MODES = ("per_task", "per_batch", "per_milestone")
 UNATTENDED_PAUSE_POLICY = {
     "paid_services": {"action": "park"},
@@ -651,9 +645,6 @@ def check_autonomy_field(field: str, val: object) -> object:
         for k in ("enabled", "full_on_last_gate"):
             if k in val and not isinstance(val[k], bool):
                 fail(f"autonomy.incremental.{k} must be true or false")
-    elif field == "pace":
-        if val not in PACES:
-            fail(f"autonomy.pace must be one of {', '.join(PACES)}")
     elif field == "task_checks":
         if val not in TASK_CHECKS:
             fail(f"autonomy.task_checks must be one of {', '.join(TASK_CHECKS)}")
@@ -5286,15 +5277,6 @@ def cmd_add_question(store: Store, a: argparse.Namespace) -> None:
     print(qid)
 
 
-def pace(store: Store) -> str:
-    """autonomy.pace (conventions.md §18): standard | fast."""
-    return (store.state.get("autonomy") or {}).get("pace") or "standard"
-
-
-# Auditors a milestone gate leaves to the release audit with pace fast: the release audit runs each of them anyway.
-FAST_GATE_SKIPS = ("ops-reviewer", "data-reviewer", "deps-auditor", "performance-auditor")
-
-
 def quality_cfg(store: Store) -> dict:
     q = json.loads(json.dumps(DEFAULT_AUTONOMY["quality"]))
     cur = store.state.get("autonomy", {}).get("quality", {})
@@ -5563,10 +5545,6 @@ def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
                                          only=_csv(a.only) or None)
         except ValueError as e:
             fail(str(e))
-        if pace(store) == "fast" and not a.only and not a.full:
-            skipped += [{"agent": x["agent"], "why": "pace fast: the release audit covers it"} for x in sel
-                        if x["agent"] in FAST_GATE_SKIPS]
-            sel = [x for x in sel if x["agent"] not in FAST_GATE_SKIPS]
     qa = store.dev / "qa" / m
     raw = qa / "raw"
     (qa / "plans").mkdir(parents=True, exist_ok=True)
@@ -5626,8 +5604,6 @@ def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
             model, effort = r["final_model"], r["final_effort"]
         except Exception:  # noqa: BLE001
             model, effort = risk.AGENT_BASE.get(ag, "sonnet/medium").split("/")
-        if ag == "spec-tracer" and not rel and pace(store) == "fast" and not a.full:
-            model, effort = "sonnet", "high"  # the release audit runs it on opus / high
         row = {"agent": ag, "dimension": dim, "why": x["why"], "action": act, "action_why": why_act, "model": model,
                "effort": effort, "heavy": ag in qaprep.HEAVY, "start": "after_baseline" if ag in qaprep.ENVIRONMENT else "now",
                "output": f".dev/qa/{m}/raw/{ag}.json", "files_review": [], "reused": 0, "spot": 0}
@@ -9213,7 +9189,7 @@ def cmd_set(store: Store, a: argparse.Namespace) -> None:
             base = _copy(auto.get(top) or DEFAULT_AUTONOMY.get(top) or {})
             store_autonomy_object(auto, top, merge_quality(base, parsed) if top == "quality" else {**base, **parsed})
         else:
-            auto[field] = check_autonomy_field(field, val if field in ("commit_style", "tips", "on_park", "task_checks", "pace") else parsed)
+            auto[field] = check_autonomy_field(field, val if field in ("commit_style", "tips", "on_park", "task_checks") else parsed)
         if top == "model_policy":  # the escalation mode set by hand is the user's exception over the presence step
             set_presence_overrides(store.state, {"model_escalation": auto["model_policy"].get("mode", "ask")})
     elif key.startswith("stack."):
@@ -9358,6 +9334,7 @@ def migrate_state(store: Store) -> None:
     s = store.state
     if isinstance(s.get("autonomy"), dict):
         s["autonomy"].pop("board_executor", None)  # 3.12: the board no longer runs anything
+        s["autonomy"].pop("pace", None)  # 3.38.1: autonomy.pace fast was measured slower and removed
     if migrate_presence(s):  # 3.17: presence steps; a copy of the state is kept before the next save changes it
         try:
             bdir = store.dev / "backup"
