@@ -629,11 +629,40 @@
   /** A long command run as a kit job (dev_state.py job, conventions §17): running, or how it ended. */
   const jobRunning = (j) => j.state === "running" || j.state === "starting";
   const JOB_WORD = tmap({ running: N_("running"), starting: N_("starting"), passed: N_("passed"), failed: N_("failed"), timed_out: N_("timed out"), stopped: N_("stopped"), lost: N_("lost") });
+  /** Where long work says it is (dev_state.py progress, conventions §17): "40% · step 2/5 · build". */
+  function progText(p) {
+    if (!p) return "";
+    const bits = [];
+    if (typeof p.pct === "number") bits.push(`${Math.round(p.pct)}%`);
+    if (Array.isArray(p.step) && p.step.length === 2) bits.push(tr("step {v}", { v: `${p.step[0]}/${p.step[1]}` }));
+    if (p.stage) bits.push(p.stage);
+    return bits.join(" · ");
+  }
+  /** The progress of a long run: a thin bar when it has a percent (or a step i/n), and its words. */
+  function progBits(p) {
+    const txt = progText(p);
+    if (!txt) return null;
+    const pct = typeof p.pct === "number" ? p.pct : Array.isArray(p.step) && p.step[1] ? (100 * p.step[0]) / p.step[1] : null;
+    let fillEl = null;
+    if (pct != null) { fillEl = h("span"); fillEl.style.width = `${Math.max(2, Math.min(100, pct))}%`; } // CSSOM: the page's CSP refuses style attributes
+    return h("span", { class: "prog" },
+      fillEl ? h("span", { class: "prog-bar", role: "img", "aria-label": `${Math.round(pct)}%` }, fillEl) : null,
+      h("span", { class: "card-sub", text: txt }));
+  }
+  /** A sign of life: "quiet 12m" past half the stall limit, "stalled 25m" past it (nothing while it moves). */
+  function beatChip(w) {
+    if (!w || w.status === "moving") return null;
+    return h("span", { class: `chip ${w.status === "stalled" ? "bad" : "wait"}`, title: w.last || null,
+      text: w.status === "stalled" ? tr("stalled {v}", { v: dur(w.idle_s || 0) }) : tr("quiet {v}", { v: dur(w.idle_s || 0) }) });
+  }
+  const workOf = (a) => (data.work || []).find((w) => w.kind === "agent" && ((a.agent_id && w.agent_id === a.agent_id) || (!w.agent_id && w.name === a.agent && w.scope === a.node)));
   function jobLi(j) {
     const run = jobRunning(j);
     const cls = run ? (j.stalled ? "bad" : "wait") : j.state === "passed" ? "ready" : "bad";
-    return h("li", { title: j.command || null },
+    const lastLine = run && j.progress && j.progress.last_line;
+    return h("li", { title: [j.command, lastLine].filter(Boolean).join("\n") || null },
       h("code", { text: j.name }), h("span", { class: `chip ${cls}`, text: j.stalled && run ? tr("silent {v}", { v: dur(j.silent_s || 0) }) : JOB_WORD[j.state] || j.state }),
+      run ? progBits(j.progress) : null,
       h("span", { class: "card-sub" }, run ? [tr(" for "), since(j.started_at), j.timeout_s ? tr(" of {v}", { v: dur(j.timeout_s) }) : null]
         : [j.exit_code != null && j.state !== "passed" ? tr("exit {v} · ", { v: j.exit_code }) : null, tr("ended {v}", { v: ago(parseT(j.ended_at)) })]),
       j.log && hasDoc(j.log.replace(/^\.dev\//, "")) ? docLink(j.log.replace(/^\.dev\//, ""), tr("log")) : null);
@@ -642,6 +671,7 @@
     const runs = skillRuns(), ags = activeAgents();
     const nx = data.next && data.next.command;
     const jobs = data.jobs || [], jrun = jobs.filter(jobRunning), jend = jobs.filter((j) => !jobRunning(j));
+    const rounds = (data.work || []).filter((w) => w.kind === "round");
     const n = runs.length + ags.length + jrun.length;
     const badge = $("live-n");
     badge.hidden = !n;
@@ -650,10 +680,13 @@
     fill($("live-pop"), h("p", { class: "pop-title", text: n ? tr("Running now") : tr("Nothing is running now") }),
       runs.length ? h("ol", { class: "rn-list" }, runs.map((r, i) => h("li", { class: i ? "nested" : null },
         h("code", { text: runCmd(r) }), h("span", { class: "card-sub" }, tr(" for "), since(r.started_at))))) : null,
-      ags.length ? [h("p", { class: "pop-title", text: plural(ags.length, "agent") }), h("ul", { class: "rn-list" }, ags.map((a) => h("li", {},
+      rounds.length ? [h("p", { class: "pop-title", text: tr("Headless round") }), h("ul", { class: "rn-list" }, rounds.map((w) => h("li", { title: w.last || null },
+        h("code", { text: w.name }), beatChip(w), progBits(w.progress), h("span", { class: "card-sub" }, tr(" for "), since(w.since)))))] : null,
+      ags.length ? [h("p", { class: "pop-title", text: plural(ags.length, "agent") }), h("ul", { class: "rn-list" }, ags.map((a) => { const w = workOf(a); return h("li", { title: w && w.last ? w.last : null },
         h("span", { class: "agent-chip" }, agentBits(a, true)),
         a.node ? (TASK_RE.test(a.node) ? h("button", { type: "button", class: "tid-btn", text: a.node, onclick: () => openTask(a.node) })
-          : h("span", { class: "chip", text: a.node.replace("GATE:", "QA ") })) : h("span", { class: "card-sub", text: tr("not linked") }))))] : null,
+          : h("span", { class: "chip", text: a.node.replace("GATE:", "QA ") })) : h("span", { class: "card-sub", text: tr("not linked") }),
+        w ? [beatChip(w), progBits(w.progress)] : null); }))] : null,
       jrun.length ? [h("p", { class: "pop-title", text: tr("Long runs") }), h("ul", { class: "rn-list" }, jrun.map(jobLi))] : null,
       jend.length ? [h("p", { class: "pop-title", text: tr("Long runs that ended") }), h("ul", { class: "rn-list" }, jend.map(jobLi))] : null,
       !n && nx && !runningRun(nx) ? h("p", { class: "pop-note top" }, tr("Next step: "), cmd(nx)) : null,

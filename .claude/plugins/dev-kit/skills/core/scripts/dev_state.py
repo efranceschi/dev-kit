@@ -105,6 +105,8 @@ Subcommands
   telemetry     summary | report | export [--all | --since D] [--json] [--out FILE] [--events]: session log, per-stage grades, export
   job ACTION    start NAME --cmd "<command>" [--timeout-min N] | wait NAME [--max S] | status | log | stop | ack: a
                 long command under a supervisor that records its exit code and stops it at its limit (never ps|grep), §17
+  progress ACTION report [--stage S] [--pct N] [--step I/N] [--note T] [--agent A --scope ID] [--job NAME] | show
+                [--scope ID] [--wait S] [--json]: progress beats of long work (stage, percent, step) and stalls, §17
   cleanup       kill agents' leftover processes recorded in .dev/run/*.pids (only inside this project)
   tmp clean     [PATH ...] [--older-than-min N]: delete scratch inside .dev/tmp/ or .dev/preview/ (never a raw rm), §17
   add-issue     register a bug / improvement / change in the queue (--type --class --title ...), conventions §15
@@ -3416,8 +3418,18 @@ def qa_auditors(store: Store, scope: str, since: float | None = None) -> list[di
             status = "stalled"
         else:
             status = "working"
+        todo = bt.get("todo") if isinstance(bt.get("todo"), dict) else {}
+        rep = progress_read(store, "agent", agent, scope)
+        prog = ({"step": [int(todo.get("done") or 0), int(todo["total"])], **({"stage": todo["stage"]} if todo.get("stage") else {})}
+                if todo.get("total") else {})
+        if rep and float(rep.get("ts") or 0) >= started - 1:
+            prog = {**prog, **_report_fields(rep)}
+            idle = min(idle, ref - float(rep["ts"]))
+            if status == "stalled" and idle <= wd["stall_s"] and elapsed <= wd["auditor_budget_min"] * 60 + wd["stall_s"]:
+                status = "working"
         out.append({"agent": agent, "agent_id": aid, "status": status, "elapsed_s": round(elapsed), "idle_s": round(idle),
-                    "last": (bt.get("tool") or None), "output": str(files[0].relative_to(store.root)) if files else None})
+                    "last": (bt.get("tool") or None), "progress": progress_text(prog) or None,
+                    "output": str(files[0].relative_to(store.root)) if files else None})
     return out
 
 
@@ -3469,6 +3481,7 @@ def cmd_qa_watch(store: Store, a: argparse.Namespace) -> None:
         return
     for r in rows:
         print(f"{r['agent']}: {r['status']} · {round(r['elapsed_s'] / 60)} min · last call {round(r['idle_s'] / 60)} min ago"
+              + (f" · {r['progress']}" if r.get("progress") and r["status"] != "delivered" else "")
               + (f" · {r['output']}" if r["output"] else ""))
     if stuck:
         print(f"stalled: {', '.join(out['stalled'])}" + (f" · settled as incomplete: {', '.join(settled)}" if settled else
@@ -7286,6 +7299,87 @@ def cmd_verify(store: Store, a: argparse.Namespace) -> None:
 JOB_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,40}$")
 JOB_ENDED = ("passed", "failed", "timed_out", "stopped")
 JOB_WAIT_MAX_S = 540  # below the 10 min a Bash tool call may last
+JOB_BEAT_S = 15  # the supervisor's own keep-alive in the job file while the command runs
+JOB_BEAT_LOST_S = 180  # no keep-alive for this long while "running": the supervisor is gone (where /proc cannot tell)
+JOB_PROGRESS_S = 5  # how often the supervisor reads the end of the log for progress
+
+
+# ------------------------------------------------------------------ progress beats (conventions.md §17)
+# Long work says where it is: a stage, a percent, a step i/n. A job prints `dev-kit progress: 40% build step 2/5` (or
+# pytest's `[ 40%]`) and its supervisor reads it from the log; a script, an agent or a round child runs `dev_state.py
+# progress report`. Every beat is also a keep-alive: what reports is not stalled, whatever its output does.
+PROGRESS_MARK = re.compile(r"dev-kit progress:\s*(.*\S)", re.I)
+PYTEST_PCT = re.compile(r"\[\s*(\d{1,3})%\]\s*$")
+PROGRESS_STEP = re.compile(r"\b(?:step\s+)?(\d{1,6})\s*/\s*(\d{1,6})\b", re.I)
+PROGRESS_PCT = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*%")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+PROGRESS_FILE = re.compile(r"[^a-z0-9._-]+")
+
+
+def parse_progress(text: str) -> dict:
+    """`40% build step 2/5` -> {pct: 40, step: [2, 5], stage: "build"}; any part may be missing."""
+    out: dict = {}
+    rest = str(text or "")
+    m = PROGRESS_PCT.search(rest)
+    if m:
+        out["pct"] = max(0, min(100, round(float(m.group(1)))))
+        rest = rest[:m.start()] + rest[m.end():]
+    m = PROGRESS_STEP.search(rest)
+    if m and 0 < int(m.group(2)):
+        out["step"] = [min(int(m.group(1)), int(m.group(2))), int(m.group(2))]
+        rest = rest[:m.start()] + rest[m.end():]
+    stage = " ".join(rest.replace("·", " ").split()).strip(" -:,;")
+    if stage:
+        out["stage"] = stage[:80]
+    return out
+
+
+def progress_from_log(tail: str) -> dict:
+    """The progress a job's output shows: its latest `dev-kit progress:` line, a later pytest `[ NN%]` over its
+    percent, and the last line printed (what it is doing, for a command that reports nothing)."""
+    lines = [ln.strip() for ln in ANSI.sub("", tail).replace("\r", "\n").splitlines() if ln.strip()]
+    out: dict = {}
+    mark_i = pct_i = -1
+    for i in range(len(lines) - 1, -1, -1):
+        if mark_i < 0:
+            m = PROGRESS_MARK.search(lines[i])
+            if m:
+                mark_i, out = i, {**parse_progress(m.group(1)), **({"pct": out["pct"]} if "pct" in out else {})}
+        if pct_i < 0 and mark_i < 0:
+            m = PYTEST_PCT.search(lines[i])
+            if m:
+                pct_i, out["pct"] = i, min(100, int(m.group(1)))
+        if mark_i >= 0:
+            break
+    if lines and not PROGRESS_MARK.search(lines[-1]):
+        out["last_line"] = lines[-1][:160]
+    return out
+
+
+def progress_text(p: dict | None) -> str:
+    """`40% · step 2/5 · build` (empty when nothing was reported)."""
+    p = p or {}
+    bits = []
+    if isinstance(p.get("pct"), (int, float)):
+        bits.append(f"{round(p['pct'])}%")
+    if isinstance(p.get("step"), list) and len(p["step"]) == 2:
+        bits.append(f"step {p['step'][0]}/{p['step'][1]}")
+    if p.get("stage"):
+        bits.append(str(p["stage"]))
+    return " · ".join(bits)
+
+
+def progress_dir(store: Store) -> Path:
+    return store.dev / "run" / "progress"
+
+
+def progress_path(store: Store, kind: str, *parts: object) -> Path:
+    name = ".".join([kind, *(PROGRESS_FILE.sub("-", str(x).lower()).strip("-") or "x" for x in parts if x)])
+    return progress_dir(store) / f"{name[:120]}.json"
+
+
+def progress_read(store: Store, kind: str, *parts: object) -> dict:
+    return _read_json(progress_path(store, kind, *parts))
 
 
 def jobs_dir(store: Store) -> Path:
@@ -7341,7 +7435,11 @@ def job_view(store: Store, rec: dict, ref: float | None = None) -> dict:
     v = dict(rec)
     if v.get("state") == "starting" and ref - float(v.get("started_ts") or ref) > 30:
         v["state"] = "lost"  # the supervisor never came up
-    if v.get("state") == "running" and not _same_proc(v.get("supervisor"), v.get("supervisor_start")):
+    # the supervisor's keep-alive: where /proc cannot tell a reused PID (macOS), a job file not refreshed for
+    # JOB_BEAT_LOST_S while "running" means its supervisor is gone
+    beat_gone = (v.get("state") == "running" and v.get("beat_ts") is not None and _proc_start(v.get("supervisor")) is None
+                 and ref - float(v.get("beat_ts") or 0) > JOB_BEAT_LOST_S)
+    if v.get("state") == "running" and (beat_gone or not _same_proc(v.get("supervisor"), v.get("supervisor_start"))):
         again = _read_json(jobs_dir(store) / f"{v.get('name')}.json")  # it may have ended between the two reads
         v = dict(again) if again.get("state") in JOB_ENDED else {**v, "state": "lost"}
     ack = jobs_dir(store) / f"{v.get('name')}.ack"
@@ -7355,6 +7453,14 @@ def job_view(store: Store, rec: dict, ref: float | None = None) -> dict:
         last_out = log.stat().st_mtime if v.get("log") else started
     except OSError:
         last_out = started
+    # what the job reported itself (`progress report` from inside it) is newer than what its log showed: it wins
+    rep = progress_read(store, "job", v.get("name"))
+    prog = dict(v.get("progress") or {})
+    if rep and float(rep.get("ts") or 0) >= started and float(rep.get("ts") or 0) >= float(prog.get("ts") or 0):
+        prog = {**prog, **{k: rep[k] for k in ("stage", "pct", "step", "note", "ts", "at") if k in rep}}
+    if rep and float(rep.get("ts") or 0) >= started:
+        last_out = max(last_out, float(rep.get("ts") or 0))
+    v["progress"] = prog
     v["silent_s"] = round(max(0.0, ref - max(started, last_out))) if v.get("state") == "running" else 0
     v["stalled"] = v.get("state") == "running" and v["silent_s"] > float(v.get("stall_s") or 1800)
     return v
@@ -7385,12 +7491,27 @@ def job_needs(store: Store) -> list[dict]:
         if why:
             out.append({"kind": "long_job", "job": j["name"], "why": why, "elapsed_s": j["elapsed_s"], "silent_s": j["silent_s"],
                         "timeout_s": j.get("timeout_s"), "since": j.get("started_at"), "log": j.get("log"),
-                        "command": str(j.get("command") or "")[:120]})
+                        "command": str(j.get("command") or "")[:120], "progress": progress_text(j.get("progress"))})
     return out
 
 
 def _job_write(store: Store, rec: dict) -> None:
     atomic_write(jobs_dir(store) / f"{rec['name']}.json", json.dumps(rec, indent=2) + "\n")
+
+
+def job_log_progress(log: Path, prev: dict | None) -> dict:
+    """The progress the end of a job's log shows (the last 32 KB), stamped when it changed."""
+    with log.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        fh.seek(max(0, fh.tell() - 32768))
+        tail = fh.read().decode("utf-8", errors="replace")
+    prog = progress_from_log(tail)
+    prev = dict(prev or {})
+    core = lambda d: {k: d.get(k) for k in ("stage", "pct", "step")}  # noqa: E731
+    if core(prog) == core(prev):  # only a new last line: the progress itself (and its time) stays
+        return {**prog, **{k: prev[k] for k in ("ts", "at") if k in prev}}
+    t = time.time()
+    return {**prog, "ts": t, "at": _iso_ts(t)}
 
 
 def job_supervise(store: Store, name: str) -> int:
@@ -7405,23 +7526,34 @@ def job_supervise(store: Store, name: str) -> int:
     with log.open("ab") as out:
         try:
             proc = subprocess.Popen(["sh", "-c", rec["command"]], cwd=rec.get("cwd") or str(store.root), stdout=out,
-                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+                                    env={**os.environ, "DEV_KIT_JOB": name, "DEV_KIT_PROJECT_ROOT": str(store.root)})
         except OSError as e:
             out.write(f"\n[dev-kit job] cannot start: {e}\n".encode())
             rec.update(state="failed", exit_code=127, ended_ts=time.time(), ended_at=_iso_ts(time.time()))
             _job_write(store, rec)
             return 1
         rec.update(state="running", pid=proc.pid, pid_start=_proc_start(proc.pid), supervisor=os.getpid(),
-                   supervisor_start=_proc_start(os.getpid()))
+                   supervisor_start=_proc_start(os.getpid()), beat_ts=time.time())
         _job_write(store, rec)
         deadline = float(rec["started_ts"]) + float(rec["timeout_s"])
         state, code = None, None
+        last_read = last_beat = time.monotonic()
         while True:
             try:
                 code = proc.wait(timeout=1.0)
                 break
             except subprocess.TimeoutExpired:
                 pass
+            if time.monotonic() - last_read >= JOB_PROGRESS_S:
+                last_read = time.monotonic()
+                with contextlib.suppress(Exception):  # the keep-alive never stops the job
+                    out.flush()
+                    prog = job_log_progress(log, rec.get("progress"))
+                    if prog != rec.get("progress") or time.monotonic() - last_beat >= JOB_BEAT_S:
+                        last_beat = time.monotonic()
+                        rec.update(progress=prog, beat_ts=time.time())
+                        _job_write(store, rec)
             if path.with_suffix(".stop").exists():
                 state = "stopped"
             elif time.time() >= deadline:
@@ -7461,7 +7593,9 @@ def _job_line(j: dict) -> str:
     if j["state"] in ("passed", "failed", "timed_out", "stopped"):
         head += f" (exit {j.get('exit_code')}) after {mins(j['elapsed_s'])} · ended {j.get('ended_at')}"
     elif j["state"] == "running":
-        head += f" for {mins(j['elapsed_s'])} of {mins(j.get('timeout_s') or 0)} · output silent {mins(j['silent_s'])}"
+        head += f" for {mins(j['elapsed_s'])} of {mins(j.get('timeout_s') or 0)}"
+        head += f" · {progress_text(j.get('progress'))}" if progress_text(j.get("progress")) else ""
+        head += f" · output silent {mins(j['silent_s'])}"
         head += " · STALLED" if j["stalled"] else ""
     elif j["state"] == "lost":
         head += " (its supervisor is gone without an exit code: run it again)"
@@ -7497,6 +7631,7 @@ def cmd_job(store: Store, a: argparse.Namespace) -> None:
         for extra in (".stop", ".ack"):
             with contextlib.suppress(OSError):
                 path.with_suffix(extra).unlink()
+        progress_path(store, "job", a.name).unlink(missing_ok=True)
         _job_write(store, rec)
         subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "--root", str(store.root), "job", "supervise", a.name],
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -7568,6 +7703,199 @@ def cmd_job(store: Store, a: argparse.Namespace) -> None:
             print(f"still running: call `job wait {a.name}` again" + (" · its output is silent past the stall limit: look at the log"
                                                                      if v.get("stalled") else ""))
     sys.exit({"passed": 0, "failed": 1, "running": 3, "starting": 3}.get(v["state"], 4))
+
+
+def _agents_ended(run: Path) -> set[str]:
+    """From the hooks' log: the ids of the agents that ended."""
+    ended: set[str] = set()
+    with contextlib.suppress(OSError):
+        for line in (run / "agents.jsonl").read_text(encoding="utf-8").splitlines()[-4000:]:
+            with contextlib.suppress(json.JSONDecodeError, AttributeError):
+                r = json.loads(line)
+                if r.get("event") == "agent_stop" and r.get("agent_id"):
+                    ended.add(str(r["agent_id"]).lower())
+    return ended
+
+
+def _beat_status(idle: float, stall: float) -> str:
+    return "stalled" if idle > stall else "quiet" if idle > stall / 2 else "moving"
+
+
+def _report_fields(rec: dict) -> dict:
+    return {k: rec[k] for k in ("stage", "pct", "step", "note") if rec.get(k) is not None}
+
+
+def live_work(store: Store, scope: str | None = None) -> list[dict]:
+    """Everything long that runs now and its last sign of life (conventions.md §17): kit jobs (their supervisor's
+    keep-alive and output), agents (each tool call is a beat in agent-beats.json; a TodoWrite gives its step; a
+    `progress report` gives its stage) and the headless round (its last tool call; done tasks or delivered auditors as
+    its percent). `status` is `moving`, `quiet` (silent past half the stall limit) or `stalled` (past it)."""
+    ref = time.time()
+    stall = watchdog(store)["stall_s"]
+    rows: list[dict] = []
+    for j in jobs_all(store):
+        if j.get("state") not in ("running", "starting"):
+            continue
+        p = j.get("progress") or {}
+        js = float(j.get("stall_s") or 1800)
+        rows.append({"kind": "job", "name": j["name"], "scope": None, "since": j.get("started_at"), "elapsed_s": j["elapsed_s"],
+                     "idle_s": j["silent_s"], "stall_s": round(js),
+                     "progress": {k: p[k] for k in ("stage", "pct", "step", "note", "last_line") if p.get(k) is not None},
+                     "status": "stalled" if j.get("stalled") else _beat_status(j["silent_s"], js)})
+    run = store.dev / "run"
+    slots = _read_json(run / "agent-slots.json")
+    beats = _read_json(run / "agent-beats.json")
+    ended = _agents_ended(run)
+    for aid, b in slots.items():
+        if not isinstance(b, dict) or str(aid).lower() in ended:
+            continue
+        age = _iso_age(b.get("at"), ref)
+        if age is None or age > 6 * 3600:
+            continue
+        started = ref - age
+        bt = beats.get(aid) if isinstance(beats.get(aid), dict) else {}
+        last = max(started, ref - (_iso_age(bt.get("last"), ref) or age))
+        prog: dict = {}
+        todo = bt.get("todo") if isinstance(bt.get("todo"), dict) else {}
+        if todo.get("total"):
+            prog = {"step": [int(todo.get("done") or 0), int(todo["total"])], **({"stage": todo["stage"]} if todo.get("stage") else {})}
+        rep = progress_read(store, "agent", b.get("agent"), b.get("scope"))
+        rts = float(rep.get("ts") or 0)
+        if rep and rts >= started - 1:
+            last = max(last, rts)
+            if rts >= ref - (_iso_age(todo.get("at"), ref) or age) - 1 or not prog:
+                prog = {**prog, **_report_fields(rep)}
+        idle = ref - last
+        if idle > 6 * 3600:
+            continue
+        rows.append({"kind": "agent", "name": str(b.get("agent") or "agent").removeprefix("dev-kit:"), "scope": b.get("scope"),
+                     "agent_id": aid, "since": b.get("at"), "elapsed_s": round(age), "idle_s": round(idle), "stall_s": round(stall),
+                     "last": " ".join(x for x in (str(bt.get("tool") or ""), str(bt.get("what") or "")[:80]) if x) or None,
+                     "progress": prog, "status": _beat_status(idle, stall)})
+    if not slots:  # no hooks here: the agents are known only from what they reported, while it is recent
+        d = progress_dir(store)
+        for f in sorted(d.glob("agent.*.json")) if d.is_dir() else []:
+            rep = _read_json(f)
+            idle = ref - float(rep.get("ts") or 0)
+            if not rep or idle > stall:
+                continue
+            rows.append({"kind": "agent", "name": rep.get("agent") or "agent", "scope": rep.get("scope"), "agent_id": None,
+                         "since": rep.get("first_at"), "elapsed_s": round(ref - float(rep.get("first_ts") or ref)),
+                         "idle_s": round(idle), "stall_s": round(stall), "last": None, "progress": _report_fields(rep),
+                         "status": _beat_status(idle, stall)})
+    mk = _read_json(round_marker(store))
+    if mk and (_pid_alive(mk.get("child")) or _pid_alive(mk.get("pid"))):
+        rid = mk.get("round")
+        age = _iso_age(mk.get("started"), ref) or 0.0
+        act = _read_json(run / "round-activity.json")
+        last = ref - age
+        if act.get("round") == rid:
+            last = max(last, ref - (_iso_age(act.get("at"), ref) or age))
+        rep = progress_read(store, "round", rid)
+        prog = {}
+        if rep and float(rep.get("ts") or 0) >= ref - age - 1:
+            last = max(last, float(rep["ts"]))
+            prog = _report_fields(rep)
+        ms = mk.get("scope")
+        if "pct" not in prog and "step" not in prog:
+            if mk.get("skill") == "implement":
+                ts_ = [t for t in store.tasks().values() if isinstance(t, dict) and t.get("milestone") == ms and t.get("status") != "dropped"]
+                if ts_:
+                    prog["step"] = [sum(1 for t in ts_ if t.get("status") == "done"), len(ts_)]
+                    prog.setdefault("stage", "tasks done")
+            elif mk.get("skill") == "qa" and ms:
+                aud = qa_auditors(store, ms, ref - age - 5)
+                if aud:
+                    prog["step"] = [sum(1 for r in aud if r["status"] == "delivered"), len(aud)]
+                    prog.setdefault("stage", "auditors delivered")
+        idle = ref - last
+        rows.append({"kind": "round", "name": f"{mk.get('skill')} {ms or ''}".strip(), "scope": ms, "round": rid,
+                     "since": mk.get("started"), "elapsed_s": round(age), "idle_s": round(idle), "stall_s": round(stall),
+                     "last": (f"{act.get('agent') or 'orchestrator'}: {act.get('tool') or ''} {str(act.get('what') or '')[:80]}".strip()
+                              if act.get("round") == rid else None),
+                     "progress": prog, "status": _beat_status(idle, stall)})
+    if scope:
+        tasks = store.tasks()
+        rows = [r for r in rows if r["kind"] == "job" or r.get("scope") == scope
+                or (tasks.get(str(r.get("scope") or "")) or {}).get("milestone") == scope]
+    return rows
+
+
+def _work_line(r: dict) -> str:
+    who = r["name"] + (f" ({r['scope']})" if r.get("scope") and r["kind"] == "agent" else "")
+    bits = [f"{r['kind']} {who}: {r['status'].upper() if r['status'] == 'stalled' else r['status']}"]
+    if progress_text(r.get("progress")):
+        bits.append(progress_text(r["progress"]))
+    bits.append(f"running {_mins(r['elapsed_s'])}")
+    bits.append(f"last sign of life {_mins(r['idle_s'])} ago (stall at {_mins(r['stall_s'])})")
+    if r.get("last"):
+        bits.append(f"last: {r['last']}")
+    elif (r.get("progress") or {}).get("last_line"):
+        bits.append(f"output: {r['progress']['last_line'][:80]}")
+    return " · ".join(bits)
+
+
+def cmd_progress(store: Store, a: argparse.Namespace) -> None:
+    """Progress beats (conventions.md §17). `report [--stage S] [--pct N] [--step I/N] [--note T] [--agent A --scope ID]
+    [--job NAME]`: a sign of life with where the work is; with no option it is a bare keep-alive. Inside a job the
+    target is that job (DEV_KIT_JOB), inside a round child the round (DEV_KIT_ROUND_ID). `show [--scope ID] [--wait S]
+    [--json]`: everything long running now with its stage and last sign of life; exit 4 when any is stalled."""
+    if a.action == "report":
+        step = None
+        if a.step:
+            m = re.fullmatch(r"\s*(\d{1,6})\s*/\s*(\d{1,6})\s*", a.step)
+            if not m or int(m.group(2)) < 1:
+                fail("--step takes I/N, e.g. 3/7")
+            step = [min(int(m.group(1)), int(m.group(2))), int(m.group(2))]
+        if a.pct is not None and not 0 <= a.pct <= 100:
+            fail("--pct takes 0 to 100")
+        job = a.job or (None if a.agent else os.environ.get("DEV_KIT_JOB"))
+        rnd = None if (job or a.agent) else os.environ.get("DEV_KIT_ROUND_ID")
+        if job:
+            if not JOB_NAME.match(job):
+                fail(f"no job {job}")
+            path, ident = progress_path(store, "job", job), {"kind": "job", "job": job}
+        elif a.agent:
+            agent = a.agent.removeprefix("dev-kit:").lower()
+            path, ident = progress_path(store, "agent", agent, a.scope), {"kind": "agent", "agent": agent, "scope": a.scope}
+        elif rnd:
+            path, ident = progress_path(store, "round", rnd), {"kind": "round", "round": rnd}
+        else:
+            fail("progress report needs --agent NAME --scope ID (an agent), --job NAME, or to run inside a job or a round child")
+        prev = _read_json(path)
+        t = time.time()
+        first = float(prev.get("first_ts") or 0)
+        if not first or t - float(prev.get("ts") or 0) > 6 * 3600:
+            first = t
+        stage = " ".join(str(a.stage or "").split())[:80] or None
+        note = " ".join(str(a.note or "").split())[:160] or None
+        rec = {**ident, "stage": stage, "pct": a.pct, "step": step, "note": note,
+               "ts": t, "at": _iso_ts(t), "first_ts": first, "first_at": _iso_ts(first), "reports": int(prev.get("reports") or 0) + 1}
+        if stage is None and a.pct is None and step is None and note is None:  # a bare keep-alive keeps where it was
+            rec.update({k: prev.get(k) for k in ("stage", "pct", "step", "note")})
+        atomic_write(path, json.dumps({k: v for k, v in rec.items() if v is not None}, indent=1) + "\n")
+        # inside the job its output is the job's log: the marker line keeps the log's order of reports
+        print(f"dev-kit progress: {progress_text(rec) or 'alive'}" if job and os.environ.get("DEV_KIT_JOB") == job
+              else f"progress: {progress_text(rec) or 'alive'}")
+        return
+    store.load()
+    deadline = time.monotonic() + max(0, min(JOB_WAIT_MAX_S, a.wait or 0))
+    rows = live_work(store, a.scope)
+    keys = {(r["kind"], r["name"], r.get("scope")) for r in rows}
+    while rows and time.monotonic() < deadline and not any(r["status"] == "stalled" for r in rows):
+        time.sleep(min(5.0, max(0.2, deadline - time.monotonic())))
+        rows = live_work(store, a.scope)
+        now_keys = {(r["kind"], r["name"], r.get("scope")) for r in rows}
+        if keys - now_keys:  # something ended: let the caller read it
+            break
+        keys = now_keys
+    stalled = [r for r in rows if r["status"] == "stalled"]
+    if a.json:
+        print(json.dumps({"work": rows, "stalled": len(stalled)}, indent=2))
+    else:
+        print("\n".join(_work_line(r) for r in rows) if rows else "nothing long is running")
+    if stalled:
+        raise SystemExit(4)
 
 
 def cmd_ledger(store: Store, a: argparse.Namespace) -> None:
@@ -11389,6 +11717,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--timeout-min", type=float, help="start: the time limit (default autonomy.quality.watchdog.job_timeout_min)")
     s.add_argument("--max", type=int, default=JOB_WAIT_MAX_S, help="wait: seconds to wait at most (at most 540)")
     s.add_argument("--lines", type=int, default=40); s.add_argument("--json", action="store_true")
+    s = sub.add_parser("progress"); s.set_defaults(fn=cmd_progress)
+    s.add_argument("action", choices=["report", "show"])
+    s.add_argument("--stage", help="report: where the work is, in a few words (e.g. \"tests\")")
+    s.add_argument("--pct", type=float, help="report: percent done, 0 to 100")
+    s.add_argument("--step", help="report: step I/N (e.g. 3/7)")
+    s.add_argument("--note", help="report: one line more")
+    s.add_argument("--agent", help="report: the agent reporting (with --scope, its task or milestone)")
+    s.add_argument("--scope", help="report: the agent's task or milestone; show: only work of this task or milestone")
+    s.add_argument("--job", help="report: the job (default: the job it runs in, DEV_KIT_JOB)")
+    s.add_argument("--wait", type=int, default=0, help="show: wait up to S seconds (at most 540) while nothing is stalled or ends")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("tmp"); s.set_defaults(fn=cmd_tmp)
     s.add_argument("action", choices=["clean"]); s.add_argument("paths", nargs="*")
     s.add_argument("--older-than-min", type=float, help="clean without paths: leave what changed more recently (default 60)")

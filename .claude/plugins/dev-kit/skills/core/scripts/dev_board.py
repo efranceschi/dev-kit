@@ -760,7 +760,7 @@ def live_agents(root: Path, qa_default: str | None = None, tasks: dict | None = 
         _link_to_tasks(active, tasks)
         return {"hooks": False, "active": active, "runs": runs}
     near = lambda h, o: h["agent"] == o["agent"] and abs(_ts(h["started_at"]) - _ts(o["started_at"])) <= LINK_WINDOW_S  # noqa: E731
-    hs = [{"agent": _short(h["agent"]), "started_at": h["started_at"],
+    hs = [{"agent": _short(h["agent"]), "started_at": h["started_at"], "agent_id": h.get("agent_id"),
            "node": scope_from_transcript(h.get("agent_id"), h.get("transcript"))} for h in hooks["active"]]
     scoped = [o for o in spawns if _node_of(o["scope"])]
     active = []
@@ -783,7 +783,8 @@ def live_agents(root: Path, qa_default: str | None = None, tasks: dict | None = 
         # 3. an auditor with no spawn while qa runs on a milestone belongs to that milestone's QA gate
         if not node and h["agent"] in QA_AGENTS and qa_node:
             node, how = qa_node, "qa_run"
-        active.append({"agent": h["agent"], "started_at": h["started_at"], "node": node, "slot": slot, "linked_by": how})
+        active.append({"agent": h["agent"], "started_at": h["started_at"], "node": node, "slot": slot, "linked_by": how,
+                       "agent_id": h.get("agent_id")})
     by_start = lambda x: (_ts(x["started_at"]), int(x["slot"]) if str(x.get("slot") or "").isdigit() else 0)  # noqa: E731
     for ag in sorted({a["agent"] for a in active if not a["node"]}):
         loose = sorted((a for a in active if a["agent"] == ag and not a["node"]), key=by_start)
@@ -1068,9 +1069,21 @@ def jobs_data(store) -> list[dict]:
         running = j.get("state") in ("running", "starting")
         if not running and now - float(j.get("ended_ts") or 0) > JOB_RECENT_S:
             continue
+        p = j.get("progress") or {}
         out.append({k: j.get(k) for k in ("name", "state", "started_at", "ended_at", "elapsed_s", "timeout_s", "silent_s",
-                                           "stalled", "exit_code", "log")} | {"command": str(j.get("command") or "")[:120]})
+                                           "stalled", "exit_code", "log")} | {"command": str(j.get("command") or "")[:120]}
+                   | {"progress": {k: p[k] for k in ("stage", "pct", "step", "last_line") if p.get(k) is not None}})
     return sorted(out, key=lambda j: (j["state"] not in ("running", "starting"), str(j.get("started_at") or "")))
+
+
+def work_data(store) -> list[dict]:
+    """Progress beats of the agents and the headless round running now (`dev_state.py progress show`, conventions.md
+    §17): stage, percent or step i/n, and how long since the last sign of life (moving, quiet or stalled). Jobs carry
+    theirs in `jobs`."""
+    try:
+        return [r for r in ds.live_work(store) if r["kind"] != "job"]
+    except Exception:  # noqa: BLE001 - a broken beat file never breaks the board
+        return []
 
 
 def denied_permissions(root: Path) -> list[dict]:
@@ -1206,6 +1219,7 @@ def build_state(root: Path, board: dict | None = None) -> dict:
         "next": {"task": nxt, "reason": why, "command": ds.next_command(store)},
         "milestones": milestones, "tasks": tasks,
         "reviews": s.get("reviews") or {}, "review_agents": review_agents(events), "jobs": jobs_data(store),
+        "work": work_data(store),
         "quality": ds.quality_cfg(store),
         "lifecycle": lifecycle(s.get("autonomy") or {}),
         "backlog": backlog,

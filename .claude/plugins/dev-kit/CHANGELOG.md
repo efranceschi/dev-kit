@@ -2,6 +2,20 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.39.0 — 2026-12-07
+
+Eduardo asked that long subtasks and background jobs send a message, preferably the stage, percent or step, as a keep-alive that tells the main process the work moves and nothing is stuck. Before, a job showed only whether its log grew, an auditor only its last tool call, and an implementer, a reviewer or the architect nothing at all while it worked.
+
+### Added
+- **Progress beats** (`conventions.md` §17). `dev_state.py progress report [--stage S] [--pct N] [--step I/N] [--note T] [--agent A --scope ID] [--job NAME]` records where a piece of work is; with no option it is a bare keep-alive that keeps the last stage. Inside a job the target is the job (`DEV_KIT_JOB`), inside a round child the round (`DEV_KIT_ROUND_ID`). Files: `.dev/run/progress/`.
+- **`dev_state.py progress show [--scope ID] [--wait S] [--json]`**: every job, agent and headless round running now, with its stage, percent or step, and its last sign of life: `moving`, `quiet` (silent past half the stall limit) or `stalled` (past it). Exit 4 when any is stalled; `--wait` (at most 540 s) returns as soon as one stalls or ends.
+- **Jobs read their own progress.** The supervisor reads the end of the log every 5 s: a `dev-kit progress: 40% build step 2/5` line, or pytest's `[ 40%]`, is the job's progress, and the last line printed is what it is doing. `job wait` and `job status` print it (`full-suite: running for 4 min of 90 min · 40% · step 2/5 · build`), and Needs you carries it on a silent job.
+- **Supervisor keep-alive.** The supervisor refreshes the job file every 15 s; where a PID cannot be checked against reuse (macOS has no `/proc`), a job file not refreshed for 3 minutes while it says running is `lost` instead of running forever.
+- **Every kit agent beats**, not only the auditors: each tool call goes to `.dev/run/agent-beats.json`, and a TodoWrite also records the agent's step (done of total, the item in progress). The fence hook now also sees TodoWrite. The implementer reports each step it starts (`agents/implementer.md` step 6b).
+- **`qa-watch` rows carry each auditor's progress** (its step and stage), and a progress report counts as a sign of life.
+- **`implement` never waits blind on the pool**: between reports it waits with `progress show --scope <M> --wait 300`; a stalled implementer is stopped, its partial work kept, the task blocked and its slot refilled.
+- **Board.** Live shows a bar and the stage on each long run, on each agent and on the headless round (with its tasks done or auditors delivered as its step), and "quiet N" or "stalled N" on whatever stopped answering. Board data: `work`, and `progress` on each job.
+
 ## 3.38.1 — 2026-12-06
 
 ### Removed

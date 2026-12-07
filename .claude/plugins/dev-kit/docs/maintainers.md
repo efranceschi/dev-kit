@@ -26,7 +26,7 @@ How the plugin is built, tested and documented. Users do not need this page.
     scripts/dev_state.py         state: init, sync-plan, ids, next, start, done, block, unblock, drop, add-task, add-question,
                                  qa-plan, audit-brief, qa-baseline, hard-floor run (a QA round prepared with no model),
                                  qa-challenges (challenges as each auditor delivers), qa-close (a QA round's bookkeeping in one command; scope `release` for the release audit), drive (autopilot's next move), release-check, arch-verify, slot list, get (one field of status --json), adhoc, land (integrate a delegated task), selfcheck, fix-tasks, conventions (print sections, --index), freeze, affected, hard-floor, ci, debt, gate, review, checkpoint, artifact, stale, xref, tests, ledger, brief, tier, set-risk, risk-profile,
-                                 risk-report, lock, qa-watch, job (long commands under a supervisor), strings, contrast, set, status, issues (add-issue, issue, pull-issues, cooldown, backlog),
+                                 risk-report, lock, qa-watch, job (long commands under a supervisor), progress (stage and keep-alive of long work), strings, contrast, set, status, issues (add-issue, issue, pull-issues, cooldown, backlog),
                                  preview, deploy, cleanup, event, feedback, telemetry, tip, tips, notify,
                                  plan edits (move-task, new-milestone, reorder, plan-apply --ops, maintenance), answer-question, release-record;
                                  lifecycle() derives the project phase (conventions §19) for status, next command,

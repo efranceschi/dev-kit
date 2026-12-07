@@ -25,8 +25,9 @@ agent without a slot, a project without .dev/state.json) passes untouched.
   checkout included, and so is a Bash command run from outside it, except `cd` into it, a read-only look, a kit script
   or a command that names the worktree (`git -C <wt>`).
 
-- Auditors (the read-only kit agents): every tool call is a heartbeat in .dev/run/agent-beats.json (`dev_state.py
-  qa-watch` reads it); a measurement script in .dev/tmp/ must run under `timeout`; once the auditor's time budget
+- Every kit agent: each tool call is a heartbeat in .dev/run/agent-beats.json, and a TodoWrite also records its step
+  (`dev_state.py qa-watch` and `progress show` read it).
+- Auditors (the read-only kit agents): a measurement script in .dev/tmp/ must run under `timeout`; once the auditor's time budget
   (autonomy.quality.watchdog.auditor_budget_min, from its SubagentStart) is spent, only writing its result file and
   `dev_score.py check` pass, so a stuck audit ends with what it verified.
 
@@ -205,15 +206,31 @@ def _age_s(iso: str) -> float | None:
     return (datetime.now(timezone.utc) - t).total_seconds()
 
 
+def todo_progress(ti: dict) -> dict | None:
+    """The step an agent is on, from its own to-do list (TodoWrite): done of total, and the item in progress."""
+    todos = ti.get("todos") if isinstance(ti.get("todos"), list) else None
+    if not todos:
+        return None
+    items = [t for t in todos if isinstance(t, dict)]
+    cur = next((t for t in items if t.get("status") == "in_progress"), None)
+    stage = " ".join(str((cur or {}).get("activeForm") or (cur or {}).get("content") or "").split())[:80]
+    return {"done": sum(1 for t in items if t.get("status") == "completed"), "total": len(items), "stage": stage or None}
+
+
 def beat(dev: Path, aid: str, bound: dict, agent: str, payload: dict) -> None:
-    """An auditor's heartbeat: its last tool call, in .dev/run/agent-beats.json (read by `dev_state.py qa-watch`)."""
+    """A kit agent's heartbeat: its last tool call, in .dev/run/agent-beats.json (read by `dev_state.py qa-watch` and
+    `progress show`); a TodoWrite also records its step (done of total) and the item it is on."""
     from datetime import datetime, timezone
     p = dev / "run" / "agent-beats.json"
     cur = read_json(p)
     ti = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     what = " ".join(str(ti.get("description") or ti.get("command") or ti.get("file_path") or ti.get("pattern") or "").split())[:120]
+    at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    prev = cur.get(aid) if isinstance(cur.get(aid), dict) else {}
+    todo = todo_progress(ti) if str(payload.get("tool_name") or "") == "TodoWrite" else None
+    cur.pop(aid, None)  # re-inserted last: the file keeps the 100 most recent
     cur[aid] = {"agent": agent, "scope": bound.get("scope"), "started": bound.get("at"), "tool": str(payload.get("tool_name") or ""),
-                "what": what, "last": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+                "what": what, "last": at, **({"todo": {**todo, "at": at}} if todo else {"todo": prev["todo"]} if prev.get("todo") else {})}
     cur = dict(list(cur.items())[-100:])
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".beat.tmp")
@@ -283,11 +300,12 @@ def decide(payload: dict, root: Path) -> dict | None:
     tool = str(payload.get("tool_name") or "")
     ti = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     wt = str(slot.get("worktree") or "")
-    if agent in AUDITORS:
+    if agent in AUDITORS or agent in kit_agents():
         try:
             beat(dev, aid, bound, agent, payload)
         except Exception:  # noqa: BLE001 - the heartbeat must never break the fence
             pass
+    if agent in AUDITORS:
         out = auditor_guard(dev, payload, agent, bound)
         if out:
             return out
