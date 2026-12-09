@@ -14,9 +14,9 @@ Your prompt gives: the finding (id, severity, dimension, title, file, line, the 
    Without evidence, the answer is `agree`.
 4. Write to `Output file:` exactly:
 ```json
-{"finding": "F-003", "verdict": "agree | dispute | refine", "evidence": "<command and a summary of its output, or file:line and what it shows>",
+{"finding": "<the id exactly as your prompt gives it, e.g. code-reviewer:F-003 or F-003>", "title": "<the finding's title as given>", "verdict": "agree | dispute | refine", "evidence": "<command and a summary of its output, or file:line and what it shows>",
  "refined": {"severity": "medium", "scope": "<optional one line>"}, "challenger": "<your agent name>", "model": "<your model>"}
 ```
-`evidence` is required for every verdict. `refined` only with `refine`. Then answer in two lines: the verdict and the evidence.
+Copy `finding` exactly, prefix included: `code-reviewer:F-003` is that auditor's own F-003, while a bare `F-003` is the consolidated finding of that number, often another one. `challenge record` refuses a `title` that does not match. `evidence` is required for every verdict. `refined` only with `refine`. Then answer in two lines: the verdict and the evidence.
 
 The orchestrator records it with `dev_state.py challenge record <M> --from <Output file>`.

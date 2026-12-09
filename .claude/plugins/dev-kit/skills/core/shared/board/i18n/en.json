@@ -140,6 +140,8 @@
     "Cut-off {review_min_overall}": "Cut-off {review_min_overall}",
     "Cut-off: reviews {review_min_overall} · usability {min_overall}": "Cut-off: reviews {review_min_overall} · usability {min_overall}",
     "Dark": "Dark",
+    "Reminder due on {date}: {v}": "Reminder due on {date}: {v}",
+    "Close it in Claude Code when handled with ": "Close it in Claude Code when handled with ",
     "Decide in Claude Code with ": "Decide in Claude Code with ",
     "Decisions": "Decisions",
     "Decisions and facts": "Decisions and facts",

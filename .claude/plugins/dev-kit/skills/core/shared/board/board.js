@@ -1788,6 +1788,11 @@
         h("span", { text: tr("Queue above the limit: {v} waiting (limit {limit}).", { v: plural(x.count, "issue"), limit: x.limit }) }),
         h("span", { class: "sub" }, tr("Plan it in Claude Code with "), cmd("/dev-kit:backlog")));
     }
+    if (x.kind === "reminder_due") {
+      return h("li", {}, issueId(x.issue),
+        h("span", { text: tr("Reminder due on {date}: {v}", { date: x.remind_on || "?", v: (issueOf(x.issue) || {}).title || "" }) }),
+        h("span", { class: "sub" }, tr("Close it in Claude Code when handled with "), cmd(`/dev-kit:issue ${x.issue}`)));
+    }
     return h("li", {}, issueId(x.issue),
       h("span", { text: tr("{v} · waiting for {v2}", { v: (issueOf(x.issue) || {}).title || "", v2: plural(x.milestones, "closed milestone") }) }),
       h("span", { class: "sub" }, tr("Decide in Claude Code with "), cmd("/dev-kit:backlog")));

@@ -96,6 +96,9 @@ def segment_safe(seg: str) -> bool:
     raw = seg.strip()
     if re.fullmatch(r"cd\s+\S+", raw) or raw in ("true", ":"):
         return True
+    # liveness of a recorded PID (a lock holder, a pid file): `kill -0 1234` signals nothing (3.42.0)
+    if re.fullmatch(r"kill\s+-0\s+\d{1,10}", raw):
+        return True
     s = _strip_wrappers(raw)
     timed = s != raw and raw.startswith("timeout")
     if _measure_ok(s, timed):
@@ -119,6 +122,7 @@ def safe_rules() -> list[str]:
     out += [f"Bash({p})" for p in SAFE_PREFIXES if " --version" in p]
     for r in ("node", "python3"):
         out += [f"Bash(timeout * {r} {SCRATCH}*)"]
+    out += ["Bash(kill -0 *)"]
     return list(dict.fromkeys(out))
 
 

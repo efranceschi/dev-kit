@@ -245,6 +245,13 @@
       "transition": "tok",
       "round": "num"
     },
+    "fence_widen": {
+      "scope": "tok",
+      "count": "num"
+    },
+    "git_unlock": {
+      "removed": "num"
+    },
     "fence_deny": {
       "agent": "tok",
       "scope": "tok",

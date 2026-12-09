@@ -140,6 +140,8 @@
     "Cut-off {review_min_overall}": "Nota de corte {review_min_overall}",
     "Cut-off: reviews {review_min_overall} · usability {min_overall}": "Nota de corte: revisões {review_min_overall} · usabilidade {min_overall}",
     "Dark": "Escuro",
+    "Reminder due on {date}: {v}": "Lembrete para {date}: {v}",
+    "Close it in Claude Code when handled with ": "Feche no Claude Code quando resolvido com ",
     "Decide in Claude Code with ": "Decida no Claude Code com ",
     "Decisions": "Decisões",
     "Decisions and facts": "Decisões e fatos",

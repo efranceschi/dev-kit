@@ -279,8 +279,9 @@ def decide(payload: dict, root: Path) -> dict | None:
             return deny(dev, "dev-kit: never tell whether something runs from a process listing (`pgrep -f`, `ps | grep`): "
                              "the search matches its own command line and says \"running\" after the work ended. Run long "
                              "commands with `dev_state.py job start NAME --cmd \"<command>\"` and wait with `dev_state.py job "
-                             "wait NAME` (it reads the exit code the supervisor records); for a PID you started, "
-                             "`kill -0 <pid>` or `wait <pid>` (conventions.md §17).", "self_match_poll",
+                             "wait NAME` (it reads the exit code the supervisor records); liveness comes from a PID file: "
+                             "`kill -0 <pid>` or `kill -0 \"$(cat <pidfile>)\"` (allowed), `wait <pid>`, or `dev_state.py lock "
+                             "status` for a kit lock (conventions.md §17).", "self_match_poll",
                         "orchestrator" if not aid else str(payload.get("agent_type") or "agent"), None, "Bash")
     if not aid:
         if rnd and payload.get("tool_name") == "Bash":

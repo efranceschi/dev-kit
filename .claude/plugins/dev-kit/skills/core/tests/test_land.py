@@ -84,14 +84,26 @@ class TestWorktreeDeps(Base):
         self.assertIn("node_modules linked from the Project root", out)
         self.assertTrue((Path(self.slot(1)["worktree"]) / "node_modules").is_symlink())
 
-    def test_does_not_link_what_git_would_commit(self) -> None:
+    def test_a_slash_rule_gets_the_link_ignored_through_info_exclude(self) -> None:
         (self.root / "node_modules").mkdir()
         (self.root / ".gitignore").write_text("node_modules/\n", encoding="utf-8")   # a trailing slash misses a symlink
         self.git("add", ".gitignore")
         self.git("commit", "-qm", "ignore")
         self.ds("start", "T-001")
         out = self.ds("slot", "open", "1", "--task", "T-001", "--worktree").stdout
-        self.assertIn("git does not ignore a link", out)
+        wt = Path(self.slot(1)["worktree"])
+        self.assertIn("node_modules linked", out)                                     # 3.41.0: made ignored, not dropped
+        self.assertTrue((wt / "node_modules").is_symlink())
+        self.assertEqual(self.git("status", "--porcelain", cwd=wt), "")
+
+    def test_does_not_link_what_git_would_commit(self) -> None:
+        (self.root / "node_modules").mkdir()
+        (self.root / ".gitignore").write_text("!node_modules\n", encoding="utf-8")   # the project wants it tracked
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "ignore")
+        self.ds("start", "T-001")
+        out = self.ds("slot", "open", "1", "--task", "T-001", "--worktree").stdout
+        self.assertIn("git would commit a link", out)
         self.assertFalse((Path(self.slot(1)["worktree"]) / "node_modules").exists())
 
 

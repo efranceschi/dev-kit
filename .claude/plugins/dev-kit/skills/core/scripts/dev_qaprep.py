@@ -6,11 +6,16 @@ scan of checklists/security-secrets.md and the dependency audit of the hard floo
 Standard library only; no state is written here (dev_state.py records everything)."""
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir
@@ -185,14 +190,75 @@ def arch_command(root: Path, kind: str) -> str | None:
     return None
 
 
-def run(cmd: str, cwd: Path, timeout: int) -> dict:
-    """Run one shell command: {"status": pass|fail|timeout, "exit", "tail" (last 20 lines), "command"}."""
+GRACE_S = 30  # SIGTERM first, SIGKILL this long after: the command's traps run and remove their locks (3.41.0)
+BEAT_S = 60  # a running command reports itself this often, so a job's log is never silent for hours
+TAIL_LINES = 60
+
+
+def run(cmd: str, cwd: Path, timeout: float | None, log: Path | None = None, beat=None, env: dict | None = None) -> dict:
+    """Run one shell command in its own process group: {"status": pass|fail|timeout, "exit", "tail" (last lines),
+    "command", "duration_s"[, "log"]}. Its whole output goes to `log` when given (kept), else to a scratch file.
+    Past `timeout` the group gets SIGTERM, then SIGKILL GRACE_S later: subprocess.run's SIGKILL of the shell alone
+    skipped its traps and left a mkdir lock behind that every later command waited on (3.41.0). `beat(elapsed_s)` is
+    called every BEAT_S while it runs."""
+    own = log is None
+    if own:
+        fd, lp = tempfile.mkstemp(prefix="dev-kit-run-", suffix=".log")
+        os.close(fd)
+        log = Path(lp)
+    else:
+        log.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    timed_out = False
     try:
-        r = subprocess.run(["sh", "-c", cmd], cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"status": "timeout", "exit": None, "command": cmd[:300], "tail": f"passed {timeout}s"}
-    tail = "\n".join(((r.stdout or "") + (r.stderr or "")).strip().splitlines()[-20:])
-    return {"status": "pass" if r.returncode == 0 else "fail", "exit": r.returncode, "command": cmd[:300], "tail": tail[-2000:]}
+        with open(log, "wb") as out:
+            proc = subprocess.Popen(["sh", "-c", cmd], cwd=str(cwd), stdout=out, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+            next_beat = BEAT_S
+            while True:
+                try:
+                    proc.wait(timeout=1.0)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                el = time.monotonic() - t0
+                if beat and el >= next_beat:
+                    next_beat += BEAT_S
+                    try:
+                        beat(el)
+                    except Exception:  # noqa: BLE001 - a report never stops the command
+                        pass
+                if timeout and el >= timeout:
+                    timed_out = True
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=GRACE_S)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(OSError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait()
+                    break
+    except OSError as e:
+        return {"status": "fail", "exit": None, "command": cmd[:300], "tail": str(e)[:2000], "duration_s": 0}
+    dur = round(time.monotonic() - t0, 1)
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+    except OSError:
+        lines = []
+    if own:
+        with contextlib.suppress(OSError):
+            log.unlink()
+    tail = "\n".join(lines[-TAIL_LINES:])[-6000:]
+    if timed_out:
+        res = {"status": "timeout", "exit": None, "command": cmd[:300], "duration_s": dur,
+               "tail": (tail + "\n" if tail else "") + f"passed {timeout}s: SIGTERM to its process group, SIGKILL {GRACE_S}s later"}
+    else:
+        res = {"status": "pass" if proc.returncode == 0 else "fail", "exit": proc.returncode, "command": cmd[:300],
+               "tail": tail, "duration_s": dur}
+    if not own:
+        res["log"] = str(log)
+    return res
 
 
 # --------------------------------------------------------------------------- secret scan (checklists/security-secrets.md)

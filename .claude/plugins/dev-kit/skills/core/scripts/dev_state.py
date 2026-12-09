@@ -11,7 +11,8 @@ Subcommands
                 the next free milestone, release, task or issue ids, without taking them
   strings       user-facing strings added since a commit (--since SHA [--worktree]), for the copy review
   contrast      WCAG contrast of the colour token pairs in ui-spec.md (--pairs fg/bg,… or automatic)
-  lock          acquire | release | status NAME: one holder at a time for an exclusive resource (--holder --ttl --wait)
+  lock          acquire | release | status | run NAME: one holder at a time for an exclusive resource (--holder --ttl
+                --wait; --pid P: the holder's process, a dead one's lock is taken over; run --cmd: hold it for one command)
   brief T       base prompt of an implementer for task T (languages, commands, verification rule, history, tier, route,
                 the finding a fix task closes, and the conventions sections an implementer needs: §3, §6)
   conventions N [N ...]  print only these sections of shared/conventions.md (an agent reads what it needs, not 105 KB)
@@ -40,7 +41,7 @@ Subcommands
   challenger M F   who challenges a critical/high finding: another role, or another model family (--json)
   challenge record M --from FILE  a challenger's verdict (agree | dispute | refine, with evidence), conventions §7
   slot ACTION N open --task T-nnn [--allow PATH] [--worktree] | close [--remove] | show | check [--since SHA] |
-                apply: the file fence of an agent slot (dev_fence.py enforces it as a hook; check fails an integration
+                apply [--dev apply|discard] | widen --files P,...: the file fence of an agent slot (dev_fence.py enforces it as a hook; check fails an integration
                 that touched a file outside); --worktree creates the task's worktree from the work branch, apply brings
                 its changes into the main checkout, conventions §17
   reconcile [--milestone M] [--since ISO] [--adopt T-nnn] [--json]   after a round or a session that stopped: close
@@ -62,7 +63,8 @@ Subcommands
   qa-plan M     plan a QA round with no model: auditors that run and why (and the skipped ones), model/effort,
                 spawn/keep/carry, files to review (ledger plans saved for qa-close), slots; writes plan-round-<n>.json
   audit-brief M AGENT  the prompt of one auditor of the planned round (files, baseline, facts, previous findings)
-  qa-baseline M the round's shared baseline: suite (recorded run), lint, type-check, exit_check runs, data smoke
+  qa-baseline M the round's shared baseline: suite (recorded run), lint, type-check, exit_check runs (a command whose
+                [paths: …] did not change since its green run is reused; --full runs all), data smoke
   adhoc         the improvised scripts the hook recorded (kinds and tool names only), ranked, with their replacement
   get PATH…     one value of `status --json` by dotted path (milestones.M2.exit_check), never a piped script
   qa-challenges M --auditor A  the challenges a delivered auditor owes (start them before the round closes)
@@ -105,12 +107,15 @@ Subcommands
   telemetry     summary | report | export [--all | --since D] [--json] [--out FILE] [--events]: session log, per-stage grades, export
   job ACTION    start NAME --cmd "<command>" [--timeout-min N] | wait NAME [--max S] | status | log | stop | ack: a
                 long command under a supervisor that records its exit code and stops it at its limit (never ps|grep), §17
+  git-unlock    remove the main checkout's and the task worktrees' stale index.lock (empty, no git running)
   progress ACTION report [--stage S] [--pct N] [--step I/N] [--note T] [--agent A --scope ID] [--job NAME] | show
                 [--scope ID] [--wait S] [--json]: progress beats of long work (stage, percent, step) and stalls, §17
   cleanup       kill agents' leftover processes recorded in .dev/run/*.pids (only inside this project)
   tmp clean     [PATH ...] [--older-than-min N]: delete scratch inside .dev/tmp/ or .dev/preview/ (never a raw rm), §17
-  add-issue     register a bug / improvement / change in the queue (--type --class --title ...), conventions §15
-  issue I       show or update an issue (--status --class --link T --duplicate-of I --note)
+  add-issue     register a bug / improvement / change / reminder (--remind-on DATE, never pulled) in the queue (--type
+                --class --title --origin ...), conventions §15
+  issue I       show or update an issue (--status, parked from any open state, --class --link T --duplicate-of I --note,
+                --schedule M: into an open milestone now)
   pull-issues M fill the milestone's issue buffer from the queue (never creates milestones)
   cooldown M    after M's gate: small issues into the next milestone (lane cooldown), if enabled
   backlog       everything pending: issues, tasks, questions, deferred findings, deploys (--json)
@@ -676,9 +681,14 @@ def check_autonomy_field(field: str, val: object) -> object:
             fail('autonomy.verify must be {"full_suite": "per_task" | "per_batch" | "per_milestone", "batch_size": 1-50}')
     elif field == "git":
         br = val.get("base_branch") if isinstance(val, dict) else None
-        if (not isinstance(val, dict) or set(val) - {"base_branch"} or not isinstance(br, (str, type(None)))
-                or (br is not None and not re.fullmatch(r"[A-Za-z0-9._/-]{1,100}", br))):
-            fail('autonomy.git must be {"base_branch": "<branch>" | null} (null = the branch of the main checkout)')
+        lists = [val.get(k, []) for k in ("fence_extra", "worktree_links")] if isinstance(val, dict) else []
+        if (not isinstance(val, dict) or set(val) - {"base_branch", "fence_extra", "worktree_links"} or not isinstance(br, (str, type(None)))
+                or (br is not None and not re.fullmatch(r"[A-Za-z0-9._/-]{1,100}", br))
+                or not all(isinstance(x, list) and len(x) <= 50 and all(isinstance(p, str) and p.strip() and not p.startswith("/")
+                                                                       and ".." not in Path(p).parts for p in x) for x in lists)):
+            fail('autonomy.git must be {"base_branch": "<branch>" | null, "fence_extra": ["<path every implementer may edit>"], '
+                 '"worktree_links": ["<git-ignored path linked into each task worktree>"]} (relative paths; null = the branch '
+                 'of the main checkout)')
     elif field == "release_flags":
         if (not isinstance(val, dict) or set(val) - {"enabled", "provider"} or not isinstance(val.get("enabled", False), bool)
                 or not isinstance(val.get("provider"), (str, type(None)))):
@@ -708,10 +718,14 @@ def check_autonomy_field(field: str, val: object) -> object:
                 or not all(isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 1000 for v in dc.values())):
             fail('autonomy.quality.deferred_cap must be {"total": 20, "medium": 10} (0 turns a cap off)')
         wd = val.get("watchdog", {})
-        if (not isinstance(wd, dict) or set(wd) - {"auditor_budget_min", "stall_min", "job_timeout_min", "job_stall_min"}
-                or not all(isinstance(v, int) and not isinstance(v, bool) and 5 <= v <= 240 for v in wd.values())):
+        # long limits (a 4-5 h integration exit check) up to a day: job_timeout_min and check_timeout_min (3.41.0)
+        span = {"job_timeout_min": (5, 1440), "check_timeout_min": (1, 1440)}
+        if (not isinstance(wd, dict) or set(wd) - {"auditor_budget_min", "stall_min", "job_timeout_min", "job_stall_min", "check_timeout_min"}
+                or not all(isinstance(v, int) and not isinstance(v, bool) and span.get(k, (5, 240))[0] <= v <= span.get(k, (5, 240))[1]
+                           for k, v in wd.items())):
             fail('autonomy.quality.watchdog must be {"auditor_budget_min": 30, "stall_min": 20, "job_timeout_min": 90, '
-                 '"job_stall_min": 30} (minutes, 5 to 240)')
+                 '"job_stall_min": 30, "check_timeout_min": 10} (minutes, 5 to 240; job_timeout_min up to 1440, '
+                 'check_timeout_min 1 to 1440)')
     elif field == "ui":
         if not isinstance(val, dict) or set(val) - set(UI_KEYS) or not all(isinstance(v, bool) for v in val.values()):
             fail(f"autonomy.ui must be an object with true/false values for {', '.join(UI_KEYS)}")
@@ -758,11 +772,35 @@ def check_policy_force(store: "Store", kind: str, name: str, scores: str | None)
         fail("policy --force refused: the security dimension is below its minimum (never forced by policy)")
 
 
-ISSUE_TYPES = ("bug", "improvement", "change")
+ISSUE_TYPES = ("bug", "improvement", "change", "reminder")  # reminder: never pulled into a milestone (3.41.0)
 ISSUE_CLASSES = ("expedite", "current", "standard", "intangible", "change")
 ISSUE_STATUSES = ("open", "scheduled", "in_progress", "done", "wontfix", "duplicate", "parked")  # parked: never pulled (§15)
 ISSUE_SEVERITIES = ("critical", "high", "medium", "low")
-ISSUE_ORIGINS = ("user", "qa", "usability", "deploy", "feedback", "review", "baseline")
+ISSUE_ORIGINS = ("user", "qa", "usability", "deploy", "feedback", "review", "baseline", "verify")
+# the words people type for an origin (3.41.0: `--origin manual` was refused)
+ORIGIN_ALIASES = {"me": "user", "manual": "user", "human": "user", "owner": "user", "operator": "user", "dev": "user",
+                  "developer": "user", "team": "user", "audit": "qa", "auditor": "qa", "gate": "qa", "test": "qa", "tests": "qa",
+                  "ux": "usability", "usability-test": "usability", "prod": "deploy", "production": "deploy", "incident": "deploy",
+                  "ops": "deploy", "monitoring": "deploy", "customer": "feedback", "client": "feedback", "support": "feedback",
+                  "users": "feedback", "user-report": "feedback", "bug-report": "feedback", "pr": "review", "code-review": "review",
+                  "legacy": "baseline", "onboarding": "baseline", "ci": "verify", "flaky": "verify", "suite": "verify"}
+
+
+def issue_origin(raw: str | None) -> tuple[str, str | None]:
+    """(origin, the words given when they were not an origin): any value is taken, a known word mapped, the rest
+    recorded as `user` with the text kept."""
+    v = re.sub(r"[\s_]+", "-", str(raw or "user").strip().lower())
+    if v in ISSUE_ORIGINS:
+        return v, None
+    if v in ORIGIN_ALIASES:
+        return ORIGIN_ALIASES[v], None
+    return "user", str(raw).strip()[:80]
+
+
+def pullable(i: dict) -> bool:
+    """An issue the queue may pull into a milestone: open, and not a reminder (3.41.0: a date reminder came back as a
+    task again and again)."""
+    return i.get("status") == "open" and i.get("type") != "reminder"
 LANES = ("hotfix", "cooldown")
 CLASS_RANK = {"standard": 0, "intangible": 1}
 SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
@@ -785,22 +823,46 @@ EXIT_KINDS = ("e2e", "cmd", "acs")
 EXIT_EXEMPT_TITLE = re.compile(r"\b(maintenance|fixes|issues|cool-?down)\b", re.I)
 
 
+EXIT_OPT_RE = re.compile(r"\s*\[(timeout|paths)\s*:\s*([^\]]*)\]\s*$", re.I)
+
+
 def parse_exit_check(val: str) -> dict:
     """`e2e: checkout.spec; cmd: npm run smoke; acs: AC-1, AC-2` -> {"e2e": [...], "cmd": [...], "acs": [...]}.
-    `acs: tasks` means the milestone inherits its tasks' ACs. Raises ValueError on an unknown kind or no check."""
+    `acs: tasks` means the milestone inherits its tasks' ACs. A `cmd:` or `e2e:` may end with options,
+    `[timeout: 4h]` (its time limit in qa-baseline) and `[paths: src/billing/, tests/integ/]` (what it exercises: a
+    green run is reused while they are unchanged), kept in "opts" as {"cmd:0": {...}}; a `timeout: 3h` part sets the
+    limit of every command of the milestone (3.41.0). Raises ValueError on an unknown kind or no check."""
     out: dict = {}
-    for part in re.split(r";\s*(?=(?:e2e|cmd|acs)\s*:)", val.strip()):
+    for part in re.split(r";\s*(?=(?:e2e|cmd|acs|timeout)\s*:)", val.strip()):
         if not part.strip():
             continue
         k, sep, v = part.partition(":")
         k = k.strip().lower()
-        if not sep or k not in EXIT_KINDS or not v.strip():
-            raise ValueError(f"exit_check part {part.strip()!r} must be one of e2e: <test>, cmd: <command>, acs: AC-n, AC-m")
-        if k == "acs":
+        if not sep or k not in EXIT_KINDS + ("timeout",) or not v.strip():
+            raise ValueError(f"exit_check part {part.strip()!r} must be one of e2e: <test>, cmd: <command>, acs: AC-n, AC-m, timeout: 3h")
+        if k == "timeout":
+            if duration_s(v) is None:
+                raise ValueError(f"exit_check timeout {v.strip()!r} must be minutes or a duration (90, 90m, 4h)")
+            out["timeout"] = v.strip()
+        elif k == "acs":
             out.setdefault("acs", []).extend(x.strip() for x in v.split(",") if x.strip())
         else:
-            out.setdefault(k, []).append(v.strip())
-    if not out:
+            v, opts = v.strip(), {}
+            while True:
+                mo = EXIT_OPT_RE.search(v)
+                if not mo:
+                    break
+                key, ov = mo.group(1).lower(), mo.group(2).strip()
+                if key == "timeout" and duration_s(ov) is None:
+                    raise ValueError(f"exit_check [timeout: {ov}] must be minutes or a duration (90, 90m, 4h)")
+                opts[key] = [x.strip() for x in ov.split(",") if x.strip()] if key == "paths" else ov
+                v = v[:mo.start()].rstrip()
+            if not v:
+                raise ValueError(f"exit_check part {part.strip()!r} has options but no {k}")
+            out.setdefault(k, []).append(v)
+            if opts:
+                out.setdefault("opts", {})[f"{k}:{len(out[k]) - 1}"] = opts
+    if not any(out.get(k) for k in EXIT_KINDS):
         raise ValueError("exit_check is empty")
     return out
 
@@ -2445,6 +2507,26 @@ def _events_quiet(store: Store) -> list[dict]:
     return _EV_CACHE[key]
 
 
+def commit_mismatch(store: Store, t: dict, tid: str, sha: str) -> str | None:
+    """Why `sha` is not this task's commit: another task already recorded it, or its message names other tasks and
+    not this one, and it touches none of this task's files (3.40.0: a commit that failed on an index lock left HEAD on
+    another task, whose SHA `done --commit $(git rev-parse HEAD)` recorded). An untagged commit is accepted."""
+    msg = _git(store, "show", "-s", "--format=%B", sha) or ""
+    if re.search(rf"(?<![\w-]){re.escape(tid)}(?![\w-])", msg, re.I):
+        return None
+    other_done = next((k for k, v in store.tasks().items() if k != tid and str(v.get("commit") or "") == sha), None)
+    if other_done:
+        return f"commit {sha[:7]} is already recorded as {other_done}'s and its message does not name {tid}"
+    named = sorted(set(re.findall(rf"\b{dids.TASK}\b", msg)) - {tid})
+    if not named:
+        return None
+    files = {str(f).strip().lstrip("./").rstrip("/") for f in t.get("files") or [] if str(f).strip()}
+    touched = [x for x in (_git(store, "show", "--name-only", "--format=", sha) or "").splitlines() if x.strip()]
+    if files and any(x == f or x.startswith(f + "/") for x in touched for f in files):
+        return None
+    return f"commit {sha[:7]} is not {tid}'s: its message names {', '.join(named)}, not {tid}, and it touches none of {tid}'s files"
+
+
 def cmd_done(store: Store, a: argparse.Namespace) -> None:
     store.load()
     t = store.task(a.task)
@@ -2478,6 +2560,10 @@ def cmd_done(store: Store, a: argparse.Namespace) -> None:
                 fail(f"{a.task}: commit {full[:7]} was made at {when}, before the task started ({t['started_at']}): the work "
                      "was not done under this start. Start the task before the work, or pass --force to record work already "
                      "committed (say why in the log)")
+            why = commit_mismatch(store, t, a.task, full)
+            if why and not a.force:
+                fail(f"{a.task}: {why}. A failed commit leaves HEAD on another task's work: commit this task first, or pass "
+                     "--force when this commit really is its work (say why in the log)")
     if t.get("started_at") and not any(e.get("event") == "agent_spawn" and e.get("scope") == a.task
                                        and "implementer" in str(e.get("agent") or "") for e in _events_quiet(store)) \
             and _events_quiet(store) and any(e.get("event") == "agent_spawn" for e in _events_quiet(store)):
@@ -2718,7 +2804,8 @@ def cmd_qa_challenges(store: Store, a: argparse.Namespace) -> None:
     for o in owed:
         ch = o["challenger"]
         print(f"{o['finding']} ({o['severity']}) {o['title']}: challenge with {ch['agent']} on {ch['model']} / {ch['effort']} "
-              f"({ch['why']}) · Slot: {o['slot']} · Output file: {o['output']} · its `finding` is {o['finding']}")
+              f"({ch['why']}) · Slot: {o['slot']} · Output file: {o['output']} · its `finding` is {o['finding']} and its "
+              f"`title` {json.dumps(o['title'], ensure_ascii=False)} (challenge record checks both)")
 
 
 def files_fp(store: Store, files: list[str]) -> str:
@@ -2752,7 +2839,21 @@ def cmd_challenge(store: Store, a: argparse.Namespace) -> None:
     if not isinstance(raw, dict):
         fail("the challenge must be a JSON object")
     fid = str(raw.get("finding") or "")
+    # a challenge written to the file `qa-challenges` named (`<auditor>-F-nnn.json`) with the bare auditor-local id
+    # used to be recorded on the consolidated finding of that number, another one (3.40.0)
+    named = re.fullmatch(rf"(.+)-({dids.FINDING})\.json", Path(a.from_file).name)
+    if ":" not in fid and named and named.group(2).upper() == fid.upper() \
+            and (store.dev / "qa" / a.milestone / "raw" / f"{named.group(1)}.json").exists():
+        fid = f"{named.group(1)}:{fid}"
+    if ":" not in fid and raw.get("auditor") and str(raw.get("auditor")) != str(raw.get("challenger") or ""):
+        fid = f"{raw['auditor']}:{fid}"
     f = finding_of(store, a.milestone, fid)
+    def _norm(x: object) -> str:
+        return re.sub(r"\W+", " ", str(x or "")).strip().lower()
+    for key in ("title", "file"):
+        if raw.get(key) and f.get(key) and _norm(raw[key]) != _norm(f[key]):
+            fail(f"the challenge names {fid} with {key} {str(raw[key])[:120]!r}, but {fid} is {str(f[key])[:120]!r}: "
+                 "write the `finding` qa-challenges printed (`<auditor>:F-nnn`, or the consolidated id), not the auditor's own number")
     verdict = raw.get("verdict")
     if verdict not in CHALLENGE_VERDICTS:
         fail(f"verdict must be one of {', '.join(CHALLENGE_VERDICTS)}")
@@ -3858,11 +3959,111 @@ def close_auditor_slots(store: Store) -> list[int]:
     return closed
 
 
+def git_env() -> dict:
+    """The environment of the kit's git calls: no optional lock (a `git status` that refreshes the index would take
+    .git/index.lock, and a parallel land or commit then fails on it; 3.40.0)."""
+    return {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+
+
+def run_soft(argv: list[str], cwd: str | None = None, timeout: float | None = None,
+             env: dict | None = None) -> subprocess.CompletedProcess:
+    """subprocess.run(capture_output, text) whose timeout ends the command with SIGTERM first, then SIGKILL 10 s
+    later: git removes its index.lock on SIGTERM and a shell runs its traps, where subprocess.run's SIGKILL left a
+    stale lock behind (3.40.0). Raises subprocess.TimeoutExpired after the command is gone, as subprocess.run does."""
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            out, err = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            out, err = proc.communicate()
+        raise subprocess.TimeoutExpired(argv, timeout or 0, output=out, stderr=err)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
 def _gitc(cwd: Path, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=timeout)
+        return run_soft(["git", "-C", str(cwd), *args], timeout=timeout, env=git_env())
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", f"git {args[0] if args else ''} passed {timeout}s")
     except (OSError, subprocess.SubprocessError) as e:
         return subprocess.CompletedProcess(args, 1, "", str(e))
+
+
+STALE_LOCK_S = 10  # an empty index.lock this old with no git process running has no holder
+
+
+def _git_running() -> bool | None:
+    """Whether any git process runs on this machine (None: cannot tell). DEV_KIT_GIT_RUNNING=0|1 pins it (tests)."""
+    if os.environ.get("DEV_KIT_GIT_RUNNING") in ("0", "1"):
+        return os.environ["DEV_KIT_GIT_RUNNING"] == "1"
+    proc = Path("/proc")
+    if proc.is_dir():
+        for d in proc.iterdir():
+            if d.name.isdigit():
+                with contextlib.suppress(OSError):
+                    if (d / "comm").read_text(encoding="utf-8").strip() in ("git", "git-remote-http", "git-remote-https"):
+                        return True
+        return False
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "comm="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return any(Path(x.strip()).name == "git" for x in out.splitlines())
+
+
+def index_locks(store: Store, *dirs: Path) -> list[Path]:
+    """The index.lock files of the main checkout and of the given worktrees that exist now."""
+    out = []
+    for d in (store.root, *dirs):
+        gd = (_gitc(d, "rev-parse", "--absolute-git-dir", timeout=30).stdout or "").strip() if d.exists() else ""
+        if gd and (Path(gd) / "index.lock").exists():
+            out.append(Path(gd) / "index.lock")
+    return out
+
+
+def stale_index_locks(store: Store, *dirs: Path) -> list[Path]:
+    """Empty index.lock files older than STALE_LOCK_S while no git process runs: a git killed mid-write left them,
+    and every later add or commit fails on them (3.40.0)."""
+    locks = []
+    for p in index_locks(store, *dirs):
+        with contextlib.suppress(OSError):
+            st = p.stat()
+            if st.st_size == 0 and time.time() - st.st_mtime >= STALE_LOCK_S:
+                locks.append(p)
+    return locks if locks and _git_running() is False else []
+
+
+def stale_lock_stop(store: Store, *dirs: Path) -> str | None:
+    locks = stale_index_locks(store, *dirs)
+    if not locks:
+        return None
+    return (f"stale git lock: {', '.join(map(str, locks))} (empty, no git process running); a git killed mid-write left it "
+            "and every add or commit fails on it. Remove it with `dev_state.py git-unlock`, then run this again")
+
+
+def cmd_git_unlock(store: Store, a: argparse.Namespace) -> None:
+    """Remove the stale index.lock files of the main checkout and of the kit's task worktrees: empty, older than
+    STALE_LOCK_S, and no git process running. A lock with content or a running git is never touched."""
+    wts = sorted((store.dev / "run" / "worktrees").glob("*")) if (store.dev / "run" / "worktrees").is_dir() else []
+    every = index_locks(store, *wts)
+    stale = stale_index_locks(store, *wts)
+    for p in stale:
+        with contextlib.suppress(OSError):
+            p.unlink()
+    for p in every:
+        print(f"{p}: {'removed (stale)' if p in stale else 'kept (not empty, recent, or git is running)'}")
+    if stale:
+        store.log(f"git-unlock removed {len(stale)} stale index.lock")
+        store.event("git_unlock", removed=len(stale))
+    if not every:
+        print("no index.lock")
 
 
 def task_target_dir(store: Store, t: dict) -> Path:
@@ -3893,28 +4094,84 @@ MANIFEST_RE = re.compile(r"(^|/)(package(-lock)?\.json|pnpm-lock\.yaml|yarn\.loc
                          r"poetry\.lock|uv\.lock|Pipfile(\.lock)?)$")
 
 
+def git_cfg(store: Store) -> dict:
+    return ((store.state.get("autonomy") or {}).get("git") or {}) if isinstance(store.state.get("autonomy"), dict) else {}
+
+
+def dep_dirs(root: Path) -> list[str]:
+    """The installed dependency folders of the Project root and of its subprojects one or two levels down
+    (`app/node_modules`, `services/api/.venv`), so a monorepo's worktree gets them too (3.41.0)."""
+    out = [d for d in DEP_DIRS if (root / d).is_dir()]
+    skip = set(DEP_DIRS) | {".git", ".dev", "dist", "build", ".claude"}
+    for lvl1 in sorted(p for p in root.iterdir() if p.is_dir() and p.name not in skip and not p.name.startswith(".")) if root.is_dir() else []:
+        for sub in [lvl1] + sorted(q for q in lvl1.iterdir() if q.is_dir() and q.name not in skip and not q.name.startswith(".")):
+            for d in DEP_DIRS:
+                if (sub / d).is_dir() and not (sub / d).is_symlink():
+                    out.append(str((sub / d).relative_to(root)))
+    return out[:20]
+
+
+ENV_FILES = (".env", ".env.local", ".env.test")
+
+
+def _ignore_link(wt: Path, rel: str) -> bool:
+    """Make git ignore a link named `rel` in the worktree: a `node_modules/` rule (trailing slash) matches a folder,
+    never a symlink, so the link went unignored and was removed (3.41.0). The pattern goes to the repository's
+    info/exclude (shared by every worktree, never committed)."""
+    if _gitc(wt, "check-ignore", "-q", "--no-index", rel, timeout=30).returncode == 0:
+        return True
+    common = (_gitc(wt, "rev-parse", "--git-common-dir", timeout=30).stdout or "").strip()
+    if not common:
+        return False
+    ex = (wt / common if not Path(common).is_absolute() else Path(common)) / "info" / "exclude"
+    try:
+        ex.parent.mkdir(parents=True, exist_ok=True)
+        cur = ex.read_text(encoding="utf-8") if ex.exists() else ""
+        line = f"/{rel}"
+        if line not in cur.splitlines():
+            ex.write_text(cur + ("" if cur.endswith("\n") or not cur else "\n")
+                          + "# dev-kit: links into task worktrees\n" * ("dev-kit: links" not in cur) + line + "\n", encoding="utf-8")
+    except OSError:
+        return False
+    return _gitc(wt, "check-ignore", "-q", "--no-index", rel, timeout=30).returncode == 0
+
+
 def link_worktree_deps(store: Store, wt: Path, t: dict) -> list[str]:
     """What the implementer did by hand in its step 3a: link the Project root's installed dependencies (node_modules,
-    .venv) into a new worktree, so it runs the tests without installing; never for a task that changes a manifest or
-    a lockfile (it installs into its own worktree). A link git does not ignore is removed again and reported."""
+    .venv, also in subprojects such as app/node_modules), its git-ignored env files (.env, app/.env) and the paths of
+    autonomy.git.worktree_links into a new worktree, so it runs the tests without installing; never dependencies for a
+    task that changes a manifest or a lockfile (it installs into its own worktree). A link is made ignored through
+    info/exclude when the project's rule does not match a symlink; one git would still commit is removed again."""
     out = []
-    if any(MANIFEST_RE.search(str(f)) for f in t.get("files") or []):
-        return ["not linked: the task changes a manifest or lockfile (install into this worktree, never through a link)"]
-    for d in DEP_DIRS:
+    manifest = any(MANIFEST_RE.search(str(f)) for f in t.get("files") or [])
+    if manifest:
+        out.append("not linked: the task changes a manifest or lockfile (install into this worktree, never through a link)")
+    deps = [] if manifest else dep_dirs(store.root)
+    envs = [str(p.relative_to(store.root)) for name in ENV_FILES for p in [store.root / name, *sorted(store.root.glob(f"*/{name}"))]
+            if p.is_file() and not p.is_symlink()]
+    extra = [x.strip().strip("/") for x in git_cfg(store).get("worktree_links") or [] if (store.root / x.strip().strip("/")).exists()]
+    for d in dict.fromkeys(deps + envs + extra):
         src, dst = store.root / d, wt / d
-        if not src.is_dir() or dst.exists() or dst.is_symlink():
+        if not src.exists() or dst.exists() or dst.is_symlink():
             continue
+        if d in envs and _gitc(store.root, "check-ignore", "-q", d, timeout=30).returncode != 0:
+            continue  # a committed env file is already in the worktree's checkout
         try:
-            dst.symlink_to(src, target_is_directory=True)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.symlink_to(src, target_is_directory=src.is_dir())
         except OSError as e:
             out.append(f"{d}: not linked ({e})")
             continue
-        if _gitc(wt, "check-ignore", "-q", d, timeout=30).returncode != 0:
+        if not _ignore_link(wt, d):
             dst.unlink()
-            out.append(f"{d}: not linked: git does not ignore a link named {d} (a `{d}/` rule with a trailing slash does not "
-                       f"match a symlink; add `{d}` to .gitignore)")
+            out.append(f"{d}: not linked: git would commit a link named {d} (add `{d}` to .gitignore)")
             continue
         out.append(f"{d} linked from the Project root")
+    if any(Path(d).name == ".venv" for d in deps) and (store.root / "src").is_dir() and (store.root / "pyproject.toml").exists():
+        out.append(f"python: the shared .venv's editable install points to the main checkout: run tests with PYTHONPATH={wt / 'src'}")
+    if any(Path(d).name == "node_modules" for d in deps):
+        out.append("typescript: `tsc -b` writes its tsbuildinfo into the shared node_modules/.tmp; pass --tsBuildInfoFile under "
+                   "the worktree (the worktree's removal deletes what it wrote there)")
     return out
 
 
@@ -4084,15 +4341,145 @@ def slot_outside(rec: dict, cwd: Path, since: str) -> tuple[list[str], list[str]
 
 
 def worktree_patch(wt: Path, base: str) -> str:
-    """The worktree's changes since its base (committed or not, new files included, .dev/ left out)."""
-    _gitc(wt, "add", "-A", "--", ".", ":(exclude).dev")
-    return _gitc(wt, "diff", "--cached", "--binary", base, "--", ".", ":(exclude).dev").stdout
+    """The worktree's changes since its base (committed or not, new files included, .dev/ left out). A failing
+    `git add` (a stale index.lock) stops here: an empty patch would read as "nothing to apply" (3.40.0)."""
+    r = _gitc(wt, "add", "-A", "--", ".", ":(exclude).dev")
+    if r.returncode != 0:
+        fail(f"git add failed in {wt}: {(r.stderr or r.stdout).strip()[:300]}"
+             + (" (run `dev_state.py git-unlock`, then again)" if "index.lock" in (r.stderr or "") else ""))
+    d = _gitc(wt, "diff", "--cached", "--binary", base, "--", ".", ":(exclude).dev")
+    if d.returncode != 0:
+        fail(f"git diff failed in {wt}: {(d.stderr or d.stdout).strip()[:300]}")
+    return d.stdout
+
+
+# .dev/ files the kit itself writes in the main checkout: a worktree's copy is stale, never applied (3.40.0)
+DEV_KIT_OWNED = re.compile(r"^\.dev/(state\.json(\.bak)?|log\.md|open-questions\.md|run/|tmp/|preview/|backup/|costs/|"
+                           r"telemetry|tips-seen\.json)")
+
+
+def worktree_dev_changes(wt: Path, base: str) -> dict[str, str]:
+    """The .dev/ files a task's worktree changed since its base ({path: blob sha, or "deleted"}), the kit's own
+    files left out. land used to drop them all, and the worktree's removal lost them (3.40.0)."""
+    if not (wt / ".dev").exists():
+        return {}
+    r = _gitc(wt, "add", "-A", "--", ".dev")
+    if r.returncode != 0:
+        fail(f"git add failed in {wt}: {(r.stderr or r.stdout).strip()[:300]}")
+    out = {}
+    for ln in (_gitc(wt, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", base, "--", ".dev").stdout or "").splitlines():
+        meta, _, path = ln.partition("\t")
+        parts = meta.split()
+        if len(parts) < 5 or not path or DEV_KIT_OWNED.match(path):
+            continue
+        out[path] = "deleted" if parts[4] == "D" else parts[3]
+    return out
+
+
+def dev_auto_paths(t: dict | None, task: str | None) -> list[str]:
+    """The .dev/ paths a task's own changes are applied for without asking: its QA evidence (.dev/qa/T-nnn/) and the
+    .dev/ files its plan lists."""
+    out = [f".dev/qa/{task}/"] if task else []
+    out += [str(f).strip().lstrip("./") if not str(f).startswith(".dev") else str(f).strip()
+            for f in (t or {}).get("files") or [] if str(f).strip().startswith(".dev/")]
+    return out
+
+
+def _covered(path: str, prefixes: list[str]) -> bool:
+    return any(path == p.rstrip("/") or (p.endswith("/") and path.startswith(p)) for p in prefixes)
+
+
+def apply_dev_changes(store: Store, rec: dict, wt: Path, base: str, mode: str | None) -> tuple[list[str], list[str], list[str]]:
+    """Carry a worktree's .dev/ changes to the main checkout (where .dev/ is the one record): the task's QA evidence
+    and planned .dev/ files always, the rest only with mode "apply"; "discard" records them as dropped. Returns
+    (applied, discarded, pending) and records each path's blob in the slot record, so the worktree is removed only
+    when nothing is pending."""
+    t = store.state.get("tasks", {}).get(rec.get("task")) if rec.get("task") else None
+    auto = dev_auto_paths(t, rec.get("task"))
+    done = dict(rec.get("dev_applied") or {})
+    dropped = dict(rec.get("dev_discarded") or {})
+    applied, discarded, pending, conflicts = [], [], [], []
+    for path, blob in sorted(worktree_dev_changes(wt, base).items()):
+        if done.get(path) == blob or dropped.get(path) == blob:
+            continue
+        if _covered(path, auto) or mode == "apply":
+            dst = store.root / path
+            try:
+                if blob == "deleted":
+                    dst.unlink(missing_ok=True)
+                elif _covered(path, [f".dev/qa/{rec.get('task')}/"]) or not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(wt / path, dst)
+                else:
+                    # an edit to a shared .dev/ file (plan.md, decisions.md...): merged, so the main checkout's own
+                    # later edits survive
+                    pf = store.dev / "tmp" / f"dev-{rec.get('slot')}.patch"
+                    pf.parent.mkdir(parents=True, exist_ok=True)
+                    pf.write_text(_gitc(wt, "diff", "--cached", "--binary", base, "--", path).stdout, encoding="utf-8")
+                    r = _gitc(store.root, "apply", "--3way", "--whitespace=nowarn", str(pf))
+                    pf.unlink(missing_ok=True)
+                    if r.returncode != 0:
+                        conflicts.append(f"{path} ({(r.stderr or '').strip()[:160]})")
+                        pending.append(path)
+                        continue
+            except OSError as e:
+                conflicts.append(f"{path} ({e})")
+                pending.append(path)
+                continue
+            done[path] = blob
+            applied.append(path)
+            _gitc(store.root, "add", "-A", "--", path, timeout=60)  # land commits it with the task
+        elif mode == "discard":
+            dropped[path] = blob
+            discarded.append(path)
+        else:
+            pending.append(path)
+    rec["dev_applied"], rec["dev_discarded"] = done, dropped
+    rec["dev_pending"] = pending
+    if conflicts:
+        rec["dev_conflicts"] = conflicts
+    else:
+        rec.pop("dev_conflicts", None)
+    return applied, discarded, pending
+
+
+def dev_pending_text(rec: dict, n: object, task: str | None) -> str:
+    ps = rec.get("dev_pending") or []
+    if not ps:
+        return ""
+    conf = rec.get("dev_conflicts") or []
+    how = (f"`land {task} --dev apply`" if task else f"`slot apply {n} --dev apply`") + " carries them to the main checkout, " \
+        + (f"`land {task} --dev discard`" if task else f"`slot apply {n} --dev discard`") + " drops them"
+    return (f"{len(ps)} .dev/ change(s) in the worktree not applied: {', '.join(ps)}"
+            + (f"; conflicts: {'; '.join(conf)}" if conf else "") + f". {how}; the worktree is kept until then")
+
+
+def clean_shared_build_info(wt: Path) -> list[str]:
+    """Delete the tsbuildinfo files a worktree's `tsc -b` wrote into a shared node_modules/.tmp through its link
+    (written after the worktree was made), so the main checkout's incremental build does not read them (3.41.0)."""
+    gone = []
+    try:
+        since = wt.stat().st_mtime - 5
+    except OSError:
+        return gone
+    for link in [p for p in wt.rglob("node_modules") if p.is_symlink()][:20]:
+        tmp = link / ".tmp"
+        for f in tmp.glob("*.tsbuildinfo") if tmp.is_dir() else []:
+            with contextlib.suppress(OSError):
+                if f.stat().st_mtime >= since:
+                    f.unlink()
+                    gone.append(str(f))
+    return gone
 
 
 def remove_worktree(store: Store, wt: Path, br: str | None, applied: str | None = None, base: str | None = None) -> str | None:
     """Remove a task worktree and its branch. Refused (returns why) when it holds changes that were not applied
     (`slot apply` records the hash of what it applied)."""
     if wt.exists():
+        why = stale_lock_stop(store, wt)
+        if why:
+            return why
+        clean_shared_build_info(wt)
         dirty = _gitc(wt, "status", "--porcelain", "--", ".", ":(exclude).dev", timeout=60).stdout.strip()
         if dirty and not (applied and base and hashlib.sha256(worktree_patch(wt, base).encode()).hexdigest() == applied):
             return f"{wt} has changes that were not applied (slot apply)"
@@ -4137,6 +4524,8 @@ def cmd_slot(store: Store, a: argparse.Namespace) -> None:
         allow = [x.strip() for x in a.allow or [] if x.strip()]
         if a.task:
             allow.append(f".dev/qa/{a.task}/")
+            # the registries every task of the project touches (App.tsx routes, a mocks folder): never outside (3.41.0)
+            allow += [x for x in git_cfg(store).get("fence_extra") or [] if x not in allow]
         if not files and not allow:
             fail("slot open needs --task (its files) or --allow")
         rec = {"slot": a.n, "task": a.task, "agent": a.agent, "files": files, "allow": allow, "opened_at": now()}
@@ -4149,6 +4538,7 @@ def cmd_slot(store: Store, a: argparse.Namespace) -> None:
             wt = open_worktree(store, a.task, t)
             rec.update({k: wt[k] for k in ("worktree", "branch", "base_ref", "base_sha")})
             wt["deps"] = link_worktree_deps(store, Path(wt["worktree"]), t)
+            rec["env"] = wt["deps"]
         store.stage(path, json.dumps(rec, indent=2) + "\n")
         store.log(f"slot {a.n} open" + (f" for {a.task}" if a.task else "") + (f" in {wt['worktree']}" if wt else ""))
         print(f"slot {a.n}: fence on {', '.join(files + allow) or '-'}" + (" (+ their tests, changelog.d/, docs/setup.d/)" if files else ""))
@@ -4162,8 +4552,30 @@ def cmd_slot(store: Store, a: argparse.Namespace) -> None:
         rec = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         fail(f"slot {a.n} is not open")
+    if a.action == "widen":
+        # the fence grows in place, the worktree and the work in it stay (3.41.0: it took slot close + open again)
+        more = [x.strip().lstrip("./") for x in _csv(a.files) if x.strip()]
+        if not more:
+            fail("slot widen needs --files <path,...>")
+        bad = [x for x in more if x.startswith("/") or ".." in Path(x).parts or x.startswith(".dev/state")]
+        if bad:
+            fail(f"slot widen: not a project path: {', '.join(bad)}")
+        added = [x for x in more if x not in (rec.get("allow") or []) and x not in (rec.get("files") or [])]
+        rec["allow"] = list(rec.get("allow") or []) + added
+        rec.setdefault("widened", []).append({"files": added, "at": now(), "reason": (a.reason or "")[:200] or None})
+        store.stage(path, json.dumps(rec, indent=2) + "\n")
+        store.log(f"slot {a.n} widen +{', '.join(added) or '-'}" + (f" ({a.reason})" if a.reason else ""))
+        store.event("fence_widen", scope=rec.get("task"), count=len(added))
+        print(f"slot {a.n} ({rec.get('task') or '-'}): fence widened by {', '.join(added) or 'nothing new'}")
+        return
     if a.action == "close":
         rec.setdefault("closed_at", now())
+        if a.remove and rec.get("worktree") and Path(rec["worktree"]).exists() and rec.get("base_sha"):
+            store.load()
+            _, _, pending = apply_dev_changes(store, rec, Path(rec["worktree"]), rec["base_sha"], "check")
+            if pending:
+                store.stage(path, json.dumps(rec, indent=2) + "\n")
+                fail(f"slot {a.n}: worktree not removed: {dev_pending_text(rec, a.n, rec.get('task'))}")
         if a.remove and rec.get("worktree"):
             why = remove_worktree(store, Path(rec["worktree"]), rec.get("branch"), rec.get("applied"), rec.get("base_sha"))
             if why:
@@ -4184,7 +4596,8 @@ def cmd_slot(store: Store, a: argparse.Namespace) -> None:
         tel.safe_emit(store.dev, "fence_deny", {"agent": tel.scope_token(rec.get("agent") or "implementer"), "scope": rec.get("task"),
                                                 "tool": "diff", "reason": "outside_files"})  # logged even though the command fails
         print(f"slot {a.n} ({rec.get('task') or '-'}): {len(outside)} file(s) outside the fence: {', '.join(outside)}")
-        print("integration refused: revert them, or record the dependency and replan the task's files")
+        print("integration refused: revert them, or widen the fence when they belong to the task (the operator's yes): "
+              f"`dev_state.py slot widen {a.n} --files {','.join(outside)}` (or `land {rec.get('task') or 'T-xxx'} --widen`)")
         raise SystemExit(1)
     if a.action == "check":
         print(f"slot {a.n} ({rec.get('task') or '-'}): {len(changed)} changed file(s), all inside the fence")
@@ -4195,6 +4608,17 @@ def cmd_slot(store: Store, a: argparse.Namespace) -> None:
     if rec.get("task"):
         begin_task(store, rec["task"], "slot apply")
     wt = Path(rec["worktree"])
+    why = stale_lock_stop(store, wt)
+    if why:
+        fail(f"slot {a.n}: {why}")
+    # the worktree's .dev/ changes first: the code may be applied already, its evidence still not (3.40.0)
+    store.load()
+    dev_applied, dev_dropped, _ = apply_dev_changes(store, rec, wt, since, getattr(a, "dev", None) or "check")
+    store.stage(path, json.dumps(rec, indent=2) + "\n")
+    for line in ([f"slot {a.n}: .dev/ applied: {', '.join(dev_applied)}"] if dev_applied else []) \
+            + ([f"slot {a.n}: .dev/ discarded: {', '.join(dev_dropped)}"] if dev_dropped else []) \
+            + ([f"slot {a.n}: {dev_pending_text(rec, a.n, rec.get('task'))}"] if rec.get("dev_pending") else []):
+        print(line)
     patch = worktree_patch(wt, since)
     if not patch.strip():
         print(f"slot {a.n} ({rec.get('task') or '-'}): nothing to apply")
@@ -4743,7 +5167,7 @@ def cmd_qa_close(store: Store, a: argparse.Namespace) -> None:
     the fix tasks (blocking findings, plus the mediums that lift a dimension over its minimum) and write the report's
     tables. Idempotent: run it again after re-running an auditor or recording the challenges. Exit 0 pass, 1 fail,
     2 invalid results (fix them or pass --placeholder-invalid), 4 challenges owed, 5 an auditor must re-run (a spot
-    check found something)."""
+    check found something, or spec-tracer's exit_check is pending: `resume`)."""
     store.load()
     m, n = a.milestone, a.round
     fix_m = m  # the milestone that takes the fix tasks: the release's last milestone for the release audit (3.32.0)
@@ -4803,6 +5227,13 @@ def cmd_qa_close(store: Store, a: argparse.Namespace) -> None:
     cons = json.loads((qa / "findings.json").read_text(encoding="utf-8"))
     summary.update({"verdict": scores.get("verdict"), "overall": scores.get("overall"), "cutoff": scores.get("cutoff"),
                     "reasons": scores.get("reasons") or [], "exit_check": (scores.get("exit") or {}).get("result")})
+    if summary["exit_check"] == "pending":
+        # spec-tracer could not judge the exit check: the baseline lagged the audited commit (a long exit check).
+        # Nothing is scored as failed; the orchestrator runs qa-baseline, then resumes spec-tracer alone (3.41.0)
+        summary["resume"] = {"auditor": "spec-tracer", "why": "exit_check pending",
+                             "how": f"run `dev_state.py qa-baseline {m}` (as a job when its exit check is long) until baseline.json "
+                                    "is on HEAD, then re-run spec-tracer alone and qa-close again"}
+        done(5)
     _sub(store, cmd_cleanup, argparse.Namespace(dry_run=False))
     close_auditor_slots(store)
     # facts: each verified fact once (an identical text is already recorded)
@@ -4943,6 +5374,8 @@ def qa_close_lines(s: dict) -> list[str]:
     for r in s.get("rerun") or []:
         out.append(f"rerun {', '.join(r['auditors'])}: a spot check found something in {', '.join(r['spot'][:5])}; its reuse was dropped, "
                    "re-run it on all its files this round, then qa-close again")
+    if s.get("resume"):
+        out.append(f"resume {s['resume']['auditor']} ({s['resume']['why']}): {s['resume']['how']}")
     if s.get("challenge"):
         out.append(f"challenge first: {', '.join(s['challenge'])} (DS challenger, then challenge record; then qa-close again)")
     for x in s.get("alerts") or []:
@@ -5010,8 +5443,9 @@ def cmd_land(store: Store, a: argparse.Namespace) -> None:
     README.md, run lint and type-check from architecture.md §8 and the affected tests given with --test, record the
     report's facts, commit with autonomy.commit_style, `done` with the SHA, and remove the worktree. Run it again after
     fixing what stopped it: every step it already did is skipped. Exit 1 apply refused, 3 a check failed, 6 a shared
-    file edited, 7 a check timed out (run it as a job), 8 the commit was refused (a hook), 9 held: the full suite is
-    running on the checkout or the last full run is red (implement 6b; a `verify:` fix task lands on red)."""
+    file edited, 7 a check timed out (run it as a job), 8 the commit was refused (a hook, a stale index.lock), 9 held: the
+    full suite is running on the checkout or the last full run is red (implement 6b; a `verify:` fix task lands on red),
+    10 the worktree changed .dev/ files outside the task's own (`--dev apply` or `--dev discard`; 3.40.0)."""
     store.load()
     t = store.task(a.task)
     if t.get("status") == "done":
@@ -5045,10 +5479,23 @@ def cmd_land(store: Store, a: argparse.Namespace) -> None:
     out, err = _sub(store, cmd_slot, argparse.Namespace(action="close", n=n, remove=False, task=None, agent=None, allow=None,
                                                          since=None, cwd=None, worktree=False))
     out, err = _sub(store, cmd_slot, argparse.Namespace(action="apply", n=n, remove=False, task=None, agent=None, allow=None,
-                                                         since=None, cwd=None, worktree=False))
+                                                         since=None, cwd=None, worktree=False, dev=getattr(a, "dev", None)))
+    outside = re.search(r"file\(s\) outside the fence: (.+)", out or "")
+    if err and outside and getattr(a, "widen", False):
+        # the operator said yes: the files the task needed beyond its plan join the fence, then the apply runs again
+        _sub(store, cmd_slot, argparse.Namespace(action="widen", n=n, files=outside.group(1).replace(", ", ","),
+                                                 reason=f"land {a.task} --widen"))
+        steps.append(f"slot {n}: fence widened by {outside.group(1)}")
+        out, err = _sub(store, cmd_slot, argparse.Namespace(action="apply", n=n, remove=False, task=None, agent=None, allow=None,
+                                                             since=None, cwd=None, worktree=False, dev=getattr(a, "dev", None)))
     if err:
-        stop(1, f"land {a.task}: integration refused", out.strip())
+        stop(1, f"land {a.task}: integration refused", (out.strip() + "\n" + err.strip()).strip())
+    steps += [ln for ln in out.strip().splitlines()[:-1] if ".dev/" in ln and "not applied" not in ln]
     steps.append(out.strip().splitlines()[-1] if out.strip() else f"slot {n}: applied")
+    srec = _read_json(slot_path(store, n))
+    if srec.get("dev_pending"):
+        # the worktree is removed at the end of land: what .dev/ holds would be lost with it (3.40.0)
+        stop(10, f"land {a.task}: {dev_pending_text(srec, n, a.task)}")
     store.load()
     t = store.task(a.task)
     target = task_target_dir(store, t)
@@ -5094,6 +5541,9 @@ def cmd_land(store: Store, a: argparse.Namespace) -> None:
     store.load()
     t = store.task(a.task)
     if bool(store.state.get("autonomy", {}).get("commit_per_task", True)):
+        why = stale_lock_stop(store, target)
+        if why:
+            stop(8, f"land {a.task}: {why}")
         if target.resolve() == store.root.resolve():
             _gitc(target, "add", "-u", "--", ".dev")
         style = str(store.state.get("autonomy", {}).get("commit_style") or DEFAULT_COMMIT_STYLE)
@@ -5789,44 +6239,101 @@ def cmd_qa_baseline(store: Store, a: argparse.Namespace) -> None:
                  "command": r.get("command"), "sha": r.get("sha"), "coverage": r.get("coverage"), "reused": True}
     base = {"milestone": m, "sha": sha, "at": now(), "suite": suite}
     recs = led.load(store.dev)
+    ec = ms.get("exit_check") or {}
+    e2e = qaprep.arch_command(store.root, "e2e")
+    smoke = qaprep.arch_command(store.root, "smoke")
+    checks = [(kind, cmd) for kind, cmd in arch_check_commands(store)
+              if not ((recs.get(f"{kind}:{sha}") or {}).get("result") == "ok")]
+    total = len(checks) + len(ec.get("cmd") or []) + (len(ec.get("e2e") or []) if e2e else 0) + (1 if smoke else 0)
+    logs = qa / "baseline"
+    for old in logs.glob("*.log") if logs.is_dir() else []:
+        old.unlink(missing_ok=True)
+    counter = {"n": 0}
+
+    def run_one(label: str, cmd: str, timeout_s: float) -> dict:
+        """One command of the baseline: its own log under .dev/qa/<M>/baseline/<n>.log, a progress line when it starts,
+        while it runs and when it ends, so `job status` never reads a long exit check as stalled (3.41.0)."""
+        counter["n"] += 1
+        n = counter["n"]
+        print(f"dev-kit progress: baseline step {n}/{total} {label} started (limit {_mins(timeout_s)})", flush=True)
+        res = qaprep.run(cmd, store.root, timeout_s, log=logs / f"{n}.log",
+                         beat=lambda el: print(f"dev-kit progress: baseline step {n}/{total} {label} running {_mins(el)}", flush=True),
+                         env={**os.environ, "DEV_KIT_SMOKE_PHASE": smoke_phase} if label == "data smoke" else None)
+        res["log"] = str((logs / f"{n}.log").relative_to(store.root))
+        print(f"dev-kit progress: baseline step {n}/{total} {label} ended: {res['status']}"
+              + (f" (exit {res['exit']})" if res.get("exit") is not None else "") + f" in {_mins(res.get('duration_s') or 0)}", flush=True)
+        return res
+
+    smoke_phase = "post_deploy" if milestone_deployed(store, m) else "pre_deploy"
     for kind, cmd in arch_check_commands(store):
         key = f"{kind}:{sha}"
         rec = recs.get(key)
         if rec and rec.get("result") == "ok":
             base[kind] = {"status": "pass", "command": cmd, "reused": True}
             continue
-        res = qaprep.run(cmd, store.root, a.timeout)
+        res = run_one(kind, cmd, check_timeout_s(store, a, ec, None))
         base[kind] = res
         if res["status"] in ("pass", "fail"):
             led.put(store.dev, key, led.fingerprint(store.root, [], [], []), "ok" if res["status"] == "pass" else "findings", None, cmd[:120])
     for kind in ("lint", "typecheck"):
         base.setdefault(kind, {"status": "n/a", "reason": f"no {kind} command in architecture.md §8"})
-    ec = ms.get("exit_check") or {}
     runs = {"cmd": [], "e2e": []}
-    for c in ec.get("cmd") or []:
-        runs["cmd"].append(qaprep.run(c, store.root, a.timeout))
-    e2e = qaprep.arch_command(store.root, "e2e")
-    for t in ec.get("e2e") or []:
+    full = bool(getattr(a, "full", False)) or m == "release"
+
+    def exit_run(kind: str, i: int, label: str, cmd: str) -> dict:
+        """An exit-check command, reused while the paths it declares (`[paths: …]`) are unchanged since its last green
+        run: a QA round that fixed only UI files no longer reruns hours of integrations (3.41.0). --full and the
+        release audit run everything."""
+        paths = ((ec.get("opts") or {}).get(f"{kind}:{i}") or {}).get("paths") or []
+        key = f"exit:{m}:{hashlib.sha256(cmd.encode()).hexdigest()[:12]}"
+        fp = None
+        if paths:
+            listed = (_gitc(store.root, "ls-files", "-co", "--exclude-standard", "--", *paths, timeout=60).stdout or "").splitlines()
+            fp = led.fingerprint(store.root, sorted(set(x for x in listed if x.strip())) or list(paths), [], [cmd])
+            prev = recs.get(key)
+            if not full and prev and prev.get("result") == "ok" and prev.get("fp") == fp:
+                counter["n"] += 1
+                print(f"dev-kit progress: baseline step {counter['n']}/{total} {label} reused: green at {str(prev.get('ref') or '')[:7]}, "
+                      f"nothing under {', '.join(paths)} changed", flush=True)
+                return {"status": "pass", "command": cmd[:300], "reused": True, "reused_from": prev.get("ref"), "paths": paths}
+        res = run_one(label, cmd, check_timeout_s(store, a, ec, (kind, i)))
+        if fp and res["status"] in ("pass", "fail"):
+            led.put(store.dev, key, fp, "ok" if res["status"] == "pass" else "findings", sha, cmd[:120])
+        return res
+
+    for i, c in enumerate(ec.get("cmd") or []):
+        runs["cmd"].append(exit_run("cmd", i, f"exit_check cmd {i + 1}", c))
+    for i, t in enumerate(ec.get("e2e") or []):
         if e2e:
             # a §8 e2e command that already names the test is run as it is, never with the test twice (3.33.0)
-            runs["e2e"].append({**qaprep.run(e2e if t in e2e.split() else f"{e2e} {shlex.quote(t)}", store.root, a.timeout), "test": t})
+            runs["e2e"].append({**exit_run("e2e", i, f"exit_check e2e {t}", e2e if t in e2e.split() else f"{e2e} {shlex.quote(t)}"),
+                                "test": t})
         else:
             runs["e2e"].append({"test": t, "status": "not_run", "reason": "no e2e command in architecture.md §8"})
     if ec:
         base["exit_check"] = {**runs, "acs": ec.get("acs") or []}
-    smoke = qaprep.arch_command(store.root, "smoke")
     if smoke:
-        res = qaprep.run(smoke, store.root, a.timeout)
+        res = run_one("data smoke", smoke, check_timeout_s(store, a, ec, None))
+        res["phase"] = smoke_phase
         base["data_smoke"] = res
         p = qa / "raw" / "data-smoke.json"
         if res["status"] != "pass":
             p.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write(p, json.dumps({"auditor": "ops-reviewer", "verdict": "fail", "sha": sha, "findings": [
-                {"id": "F-001", "severity": "high", "title": "Data smoke fails", "file": ".dev/architecture.md",
-                 "evidence": f"`{smoke}` -> {res['status']} (exit {res['exit']}): {res['tail'][-400:]}",
-                 "recommendation": "make the data smoke pass (new tables have rows, jobs report ok)",
+            pre = smoke_phase == "pre_deploy"
+            # before the milestone's own deploy its new tables and columns do not exist yet: the failure is a medium
+            # note and the post-deploy smoke decides, instead of a new high finding every round that holds the
+            # environment auditors (3.41.0). Its id stays F-900 (never an auditor's own F-001) so a challenge carries over.
+            atomic_write(p, json.dumps({"auditor": "ops-reviewer", "verdict": "pass" if pre else "fail", "sha": sha, "findings": [
+                {"id": "F-900", "severity": "medium" if pre else "high",
+                 "title": "Data smoke fails before the milestone's deploy" if pre else "Data smoke fails",
+                 "file": ".dev/architecture.md",
+                 "evidence": f"`{smoke}` -> {res['status']} (exit {res['exit']}): {res['tail'][-400:]} (full log {res['log']})",
+                 "recommendation": ("check it after the deploy (the post-deploy smoke decides); the smoke can skip objects that "
+                                    "do not exist yet when DEV_KIT_SMOKE_PHASE=pre_deploy") if pre
+                                   else "make the data smoke pass (new tables have rows, jobs report ok)",
                  "verify_by": smoke[:300]}]}, indent=2, ensure_ascii=False) + "\n")
-            base["environment_auditors"] = "skip: the data smoke fails"
+            if not pre:
+                base["environment_auditors"] = "skip: the data smoke fails"
         elif p.exists():
             p.unlink()
     ui = any(r["agent"] in qaprep.UI_AUDITORS for r in (latest_qa_plan(store, m, None).get("auditors") or [])) \
@@ -5844,6 +6351,38 @@ def cmd_qa_baseline(store: Store, a: argparse.Namespace) -> None:
              f", e2e {sum(r['status'] == 'pass' for r in runs['e2e'])}/{len(runs['e2e'])}" if ec else "")
           + (f" · data smoke {base['data_smoke']['status']}" if smoke else "")
           + f"\nwrote .dev/qa/{m}/baseline.json")
+
+
+DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(s|sec|m|min|h|hr|hours?)?\s*$", re.I)
+
+
+def duration_s(v: object) -> float | None:
+    """`90` (minutes), `90m`, `4h`, `3600s` -> seconds; None when unreadable."""
+    m = DURATION_RE.match(str(v if v is not None else ""))
+    if not m:
+        return None
+    unit = (m.group(2) or "m").lower()
+    return float(m.group(1)) * (1 if unit.startswith("s") else 3600 if unit.startswith("h") else 60)
+
+
+def check_timeout_s(store: Store, a: argparse.Namespace, ec: dict, which: tuple | None) -> float:
+    """The time limit of one baseline command: its own `[timeout: 4h]` in the exit_check, else the milestone's
+    `timeout:` part, else --timeout, else autonomy.quality.watchdog.check_timeout_min (default 10) (3.41.0)."""
+    if which:
+        own = ((ec.get("opts") or {}).get(f"{which[0]}:{which[1]}") or {}).get("timeout")
+        if duration_s(own):
+            return duration_s(own)
+        if duration_s(ec.get("timeout")):
+            return duration_s(ec.get("timeout"))
+    if getattr(a, "timeout", None):
+        return float(a.timeout)
+    return float((quality_cfg(store).get("watchdog") or {}).get("check_timeout_min", 10)) * 60
+
+
+def milestone_deployed(store: Store, m: str) -> bool:
+    """Whether a deploy of milestone `m` succeeded in any environment (its tables and columns exist there)."""
+    return any(r.get("milestone") == m and r.get("status") == "ok"
+               for d in (store.state.get("deploys") or {}).values() if isinstance(d, dict) for r in d.get("history") or [])
 
 
 def _floor_from_run(res: dict, what: str) -> dict:
@@ -5923,14 +6462,19 @@ def cmd_hard_floor_run(store: Store, a: argparse.Namespace) -> None:
         extra = [f"{len(sec['legacy'])} in untouched legacy code"] if sec["legacy"] else []
         extra += [f"history has {sec['history']} commit(s) with a private key"] if sec["history"] else []
         checks["secrets"] = {"status": "pass", "tool": "dev-kit secret scan", "detail": "; ".join(extra) or None}
-    axe_p = qa / "shots" / "axe.json"
+    # the harness template wrote `a11y.json` while this read only `shots/axe.json`, so the check said n/a and real
+    # violations passed (3.40.0): the first that exists is read
+    axe_p = next((p for p in (qa / "shots" / "axe.json", qa / "a11y.json", qa / "shots" / "a11y.json") if p.exists()),
+                 qa / "shots" / "axe.json")
     if base.get("harness") and axe_p.exists():
         try:
             ax = json.loads(axe_p.read_text(encoding="utf-8"))
             runs = ax if isinstance(ax, list) else [ax]
-            bad = [v for r in runs if isinstance(r, dict) for v in r.get("violations") or [] if v.get("impact") in ("serious", "critical")]
+            # axe's own result ({"violations": [...]}) per page, or the harness's flat list of violations
+            viols = [v for r in runs if isinstance(r, dict) for v in (r.get("violations") if "violations" in r else [r]) or []]
+            bad = [v for v in viols if isinstance(v, dict) and v.get("impact") in ("serious", "critical")]
             checks["a11y"] = ({"status": "fail", "severity": "critical" if any(v.get("impact") == "critical" for v in bad) else "high",
-                               "detail": ", ".join(sorted({str(v.get("id")) for v in bad}))[:300], "tool": "axe"} if bad
+                               "detail": ", ".join(sorted({str(v.get("id") or v.get("rule")) for v in bad}))[:300], "tool": "axe"} if bad
                               else {"status": "pass", "tool": "axe"})
         except (OSError, json.JSONDecodeError):
             checks["a11y"] = {"status": "n/a", "reason": "axe.json is not valid JSON"}
@@ -6801,8 +7345,12 @@ def _lock_read(path: Path) -> dict | None:
 
 
 def _lock_expired(rec: dict | None) -> bool:
+    """Free to take: no lock, a holder process that is gone (a lock with a PID never expires while it lives), or
+    past its ttl (3.41.0: a killed holder's lock used to stay until a human removed it)."""
     if not rec:
         return True
+    if rec.get("pid"):
+        return not _same_proc(rec.get("pid"), rec.get("pid_start"))
     try:
         at = datetime.fromisoformat(str(rec.get("at")).replace("Z", "+00:00"))
     except ValueError:
@@ -6821,7 +7369,8 @@ def cmd_lock(store: Store, a: argparse.Namespace) -> None:
         if a.json:
             print(json.dumps({k: {**(v or {}), "expired": _lock_expired(v)} for k, v in recs.items()}, indent=2))
         else:
-            print("\n".join(f"{k}: {v.get('holder')} since {v.get('at')}" + (" (expired)" if _lock_expired(v) else "")
+            print("\n".join(f"{k}: {v.get('holder')} since {v.get('at')}"
+                            + ((" (its process is gone: the next acquire takes it over)" if v.get("pid") else " (expired)") if _lock_expired(v) else "")
                             for k, v in recs.items() if v) or "no locks held")
         return
     if not a.name:
@@ -6834,28 +7383,58 @@ def cmd_lock(store: Store, a: argparse.Namespace) -> None:
         path.unlink(missing_ok=True)
         print(f"released {a.name}")
         return
+    run = a.action == "run"
+    if run and not (a.cmd or "").strip():
+        fail('lock run needs --cmd "<command>"')
+    pid = os.getpid() if run else int(a.pid) if a.pid else None
+    if pid and not a.holder:
+        a.holder = f"pid-{pid}"
     if not a.holder:
-        fail("lock acquire needs --holder <agent-slot> (e.g. implementer-2)")
+        fail("lock acquire needs --holder <agent-slot> (e.g. implementer-2) or --pid <the holder's process>")
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + max(0, a.wait or 0)
     while True:
-        body = json.dumps({"holder": a.holder, "at": now(), "ttl_min": a.ttl, "note": (a.note or "")[:120]})
+        body = json.dumps({"holder": a.holder, "at": now(), "ttl_min": a.ttl, "note": (a.note or "")[:120],
+                           **({"pid": pid, "pid_start": _proc_start(pid)} if pid else {})})
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(body)
-            print(f"acquired {a.name} for {a.holder} (expires in {a.ttl} min unless renewed)")
+            if run:
+                break
+            print(f"acquired {a.name} for {a.holder}" + (f" (while pid {pid} lives)" if pid else f" (expires in {a.ttl} min unless renewed)"))
             return
         except FileExistsError:
             rec = _lock_read(path)
             if rec and rec.get("holder") == a.holder or _lock_expired(rec):
-                path.write_text(body, encoding="utf-8")  # renew own lock, or take over an expired one
-                print(f"acquired {a.name} for {a.holder}" + ("" if rec and rec.get("holder") == a.holder else " (previous lock expired)"))
+                path.write_text(body, encoding="utf-8")  # renew own lock, or take over an expired or dead one
+                if rec and rec.get("holder") != a.holder:
+                    store.log(f"lock {a.name}: taken over from {rec.get('holder')} (expired or its process is gone)")
+                if run:
+                    break
+                print(f"acquired {a.name} for {a.holder}" + ("" if rec and rec.get("holder") == a.holder else
+                                                              " (previous holder gone)" if rec and rec.get("pid") else " (previous lock expired)"))
                 return
             if time.monotonic() >= deadline:
                 print(f"{a.name} is held by {rec.get('holder')} since {rec.get('at')}; retry later or pass --wait <seconds>")
                 sys.exit(3)
             time.sleep(min(5.0, max(0.2, deadline - time.monotonic())))
+    # run: hold the lock for one command and release it however the command ends, SIGTERM included, so its traps
+    # run and nothing is left behind (3.41.0)
+    proc = subprocess.Popen(["sh", "-c", a.cmd], cwd=str(store.root), start_new_session=True)
+
+    def forward(signum, _frame):
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signum)
+    old = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    try:
+        code = proc.wait()
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+        if (_lock_read(path) or {}).get("pid") == pid:
+            path.unlink(missing_ok=True)
+    sys.exit(code if code >= 0 else 128 - code)
 
 
 TMP_SWEEP_AGE_S = 3600  # a sweep without paths leaves what changed in the last hour (a parallel worker's scratch)
@@ -6962,7 +7541,7 @@ DEPLOY_STATUS = ("ok", "failed", "rolled_back")
 
 def _git(store: Store, *args: str) -> str | None:
     try:
-        r = subprocess.run(["git", "-C", str(store.root), *args], capture_output=True, text=True, timeout=10)
+        r = run_soft(["git", "-C", str(store.root), *args], timeout=10, env=git_env())
         return r.stdout.strip() if r.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -7032,13 +7611,30 @@ def cmd_tests(store: Store, a: argparse.Namespace) -> None:
                 a.duration = round(float(jr["ended_ts"]) - float(jr["started_ts"]), 1)
         if a.passed is None or a.failed is None:
             fail("tests record needs --passed and --failed (or --from-job NAME)")
+        flaky = _csv(getattr(a, "flaky", None))
+        if flaky and a.failed:
+            fail("--flaky records the tests that failed in the full run and passed when run again alone: the run is then "
+                 "green (--failed 0)")
         rec = {"sha": sha, "kind": a.kind, "command": (a.command or "")[:200], "passed": a.passed, "failed": a.failed,
                "coverage": a.coverage, "duration_s": a.duration, "dirty": bool(_tree_dirty(store)) if not a.sha else False,
-               "at": now()}
+               "at": now(), **({"flaky": flaky[:50]} if flaky else {})}
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
         print(f"tests {a.kind}: {a.passed} passed, {a.failed} failed at {sha[:7]}" + (" (dirty tree: not reusable)" if rec["dirty"] else ""))
+        for name in flaky[:50]:
+            # a test that fails under parallel load and passes alone is its own finding, never a red run (3.41.0)
+            title = f"Flaky test: {name}"[:200]
+            open_iss = next((k for k, v in issues(store).items() if v.get("title") == title and v.get("status") not in ("done", "wontfix", "duplicate")), None)
+            if open_iss:
+                print(f"flaky {name}: already {open_iss}")
+                continue
+            out, err = _sub(store, cmd_add_issue, argparse.Namespace(
+                type="bug", title=title, cls="intangible", severity="medium", effort="S", affects=None, origin="verify",
+                acceptance=[f"{name} passes 20 runs in a row under the full suite's parallel load"], force=False, force_class=None,
+                note=f"failed in the full run at {sha[:7]} and passed when run again alone", files=None))
+            print(f"flaky {name}: {out.strip().splitlines()[0] if out.strip() else err}")
+            store.load()
         return
     # lookup
     head = _git(store, "rev-parse", a.sha or "HEAD")
@@ -7437,8 +8033,11 @@ def job_view(store: Store, rec: dict, ref: float | None = None) -> dict:
         v["state"] = "lost"  # the supervisor never came up
     # the supervisor's keep-alive: where /proc cannot tell a reused PID (macOS), a job file not refreshed for
     # JOB_BEAT_LOST_S while "running" means its supervisor is gone
+    # JOB_BEAT_LOST_S while "running" means its supervisor is gone, unless both the supervisor and the command still
+    # answer kill -0: a laptop that slept for an hour skipped beats without losing the job (3.41.0)
     beat_gone = (v.get("state") == "running" and v.get("beat_ts") is not None and _proc_start(v.get("supervisor")) is None
-                 and ref - float(v.get("beat_ts") or 0) > JOB_BEAT_LOST_S)
+                 and ref - float(v.get("beat_ts") or 0) > JOB_BEAT_LOST_S
+                 and not (_pid_alive(v.get("supervisor")) and _pid_alive(v.get("pid"))))
     if v.get("state") == "running" and (beat_gone or not _same_proc(v.get("supervisor"), v.get("supervisor_start"))):
         again = _read_json(jobs_dir(store) / f"{v.get('name')}.json")  # it may have ended between the two reads
         v = dict(again) if again.get("state") in JOB_ENDED else {**v, "state": "lost"}
@@ -7699,6 +8298,11 @@ def cmd_job(store: Store, a: argparse.Namespace) -> None:
             except OSError:
                 tail = []
             print("\n".join(f"  | {ln}" for ln in tail))
+        elif v["state"] == "lost":
+            # lost is not failed: the command's result is unknown, so nothing may be recorded from it (3.41.0)
+            print(f"lost, not failed: its supervisor ended without writing an exit code, so the result is unknown. Run it again: "
+                  f"dev_state.py job start {a.name} --cmd {shlex.quote(str(v.get('command') or ''))}"
+                  + (f" --timeout-min {round(float(v['timeout_s']) / 60)}" if v.get("timeout_s") else ""))
         elif v["state"] in ("running", "starting"):
             print(f"still running: call `job wait {a.name}` again" + (" · its output is silent past the stall limit: look at the log"
                                                                      if v.get("stalled") else ""))
@@ -7949,11 +8553,23 @@ def cmd_ledger(store: Store, a: argparse.Namespace) -> None:
         if not a.target:
             fail(f"ledger {act} needs --target (prd, design, plan, docs)")
         files = _files_arg(store, a) or [f".dev/{x}" for n in led_review_artifacts(a.target) for x in ARTIFACT_FILES[n] if "*" not in x]
+        # a document section is judged by its text and the context given, not by the kit's version: with the version in
+        # the salt every plugin update flagged all sections as changed (3.41.0). The context is kept so `review
+        # --count-run` records the round's sections even when this step was skipped.
+        salt = [x for x in salt if not x.startswith("kit:")]
+        with contextlib.suppress(OSError):
+            ctxf = store.dev / "reviews" / a.target / "sections-context.json"
+            ctxf.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(ctxf, json.dumps({"context": context, "salt": salt, "files": files}, indent=2) + "\n")
         if act == "sections":
             res = led.section_plan(store.dev, store.root, a.target, files, context, salt, spot, seed, no_cache)
+            if res["sections"] and not any(r.get("key", "").startswith(f"review:{a.target}:") for r in led.load(store.dev).values()):
+                res["no_records"] = True  # nothing recorded yet: every section reads as never reviewed
             store.event("ledger", scope=tel.scope_token(f"review:{a.target}"), review=len(res["review"]),
                         reuse=len(res["reuse"]), spot=len(res["spot"]), no_cache=no_cache)
-            out(res, f"review {a.target}: {len(res['review'])} of {res['sections']} section(s) to review, {len(res['reuse'])} reused"
+            out(res, (f"review {a.target}: no section was ever recorded (record-sections after each round; `review --count-run` "
+                      "now does it), so every section is listed: use the snapshot diff of the previous round instead\n" if res.get("no_records") else "")
+                + f"review {a.target}: {len(res['review'])} of {res['sections']} section(s) to review, {len(res['reuse'])} reused"
                 + "".join(f"\n  {x['file']} § {x['section']} (lines {x['lines'][0]}-{x['lines'][1]}): {x['why']}" for x in res["review"]))
             return
         lines: dict[str, list[int]] = {}
@@ -8114,6 +8730,9 @@ def cmd_brief(store: Store, a: argparse.Namespace) -> None:
         out[-1] = f"Base commit: {wts[0]['base_sha'][:7]} ({wts[0]['base_ref']})"
         out += [f"Worktree: {wts[0]['worktree']} (branch {wts[0]['branch']}). Work only there: first `cd {wts[0]['worktree']}`; "
                 "never edit the main checkout (the fence denies it)."]
+        out += [f"Worktree environment: {x}" for x in wts[0].get("env") or []]
+        out += [f"Fence: {', '.join((wts[0].get('files') or []) + (wts[0].get('allow') or []))} (+ their tests, changelog.d/, "
+                "docs/setup.d/). A file outside it: say so in the report (land offers `slot widen`), never edit it silently"]
     out += ["", "Acceptance:"]
     out += [f"  - {x}" for x in t.get("acceptance") or ["(none listed: ask the orchestrator)"]]
     out += [f"Test notes: {t.get('test_notes') or '-'}", f"Files: {', '.join(t.get('files') or []) or '-'}"]
@@ -8647,13 +9266,21 @@ def cmd_add_issue(store: Store, a: argparse.Namespace) -> None:
     store.load()
     check_issue_fields(a.type, a.cls, a.severity, a.effort, a.force)
     check_issue_class(a.cls, a.severity, a.force_class)
-    if a.origin not in ISSUE_ORIGINS:
-        fail(f"--origin must be one of {', '.join(ISSUE_ORIGINS)}")
+    origin, origin_text = issue_origin(a.origin)
+    remind_on = getattr(a, "remind_on", None)
+    if remind_on:
+        try:
+            datetime.strptime(remind_on, "%Y-%m-%d")
+        except ValueError:
+            fail("--remind-on must be a date, YYYY-MM-DD")
+    if a.type == "reminder" and not remind_on:
+        fail("a reminder needs --remind-on YYYY-MM-DD (it shows in Needs you that day, and is never pulled into a milestone)")
     iid = new_issue_id(store)
     issues(store)[iid] = {
         "title": a.title, "type": a.type, "class": a.cls, "severity": a.severity, "effort": a.effort,
         "status": "open", "affects": [x.strip() for x in (a.affects or "").split(",") if x.strip()],
-        "acceptance": a.acceptance or [], "origin": a.origin, "tasks": [], "scheduled_in": None,
+        "acceptance": a.acceptance or [], "origin": origin, "tasks": [], "scheduled_in": None,
+        **({"origin_text": origin_text} if origin_text else {}), **({"remind_on": remind_on} if remind_on else {}),
         "duplicate_of": None, "created_at": now(), "closed_at": None, "note": a.note, "files": _csv(getattr(a, "files", None)),
         "closed_milestones_at_creation": closed_count(store),
         **({"class_reason": a.force_class} if a.force_class else {}),
@@ -8693,8 +9320,19 @@ def cmd_issue(store: Store, a: argparse.Namespace) -> None:
     if a.status:
         if a.status not in ISSUE_STATUSES:
             fail(f"--status must be one of {', '.join(ISSUE_STATUSES)}")
-        if a.status == "parked" and i["status"] not in ("open", "parked"):
-            fail(f"{a.id} is {i['status']}; only an open issue is parked")
+        if a.status == "parked" and i["status"] in ("done", "wontfix", "duplicate"):
+            fail(f"{a.id} is {i['status']}; a closed issue is not parked")
+        if a.status == "parked" and i["status"] in ("scheduled", "in_progress"):
+            # parked from a milestone (3.41.0): its tasks not started leave the plan; one being built must end first
+            busy = [x for x in i.get("tasks") or [] if (store.tasks().get(x) or {}).get("status") == "in_progress"]
+            if busy:
+                fail(f"{a.id}: {', '.join(busy)} is being built; finish or block it first, then park the issue")
+            for x in i.get("tasks") or []:
+                tx = store.tasks().get(x)
+                if tx and tx.get("status") in ("todo", "blocked"):
+                    tx.update(status="dropped", blocked_reason=None, dropped_reason=f"{a.id} parked", dropped_at=now())
+                    store.event("task", task=x, transition="drop", type=tx.get("type"), milestone=tx.get("milestone"))
+            i["scheduled_in"] = None
         if i["status"] == "parked" and a.status not in ("open", "parked", "wontfix", "duplicate"):
             fail(f"{a.id} is parked; make it open first (it leaves parked only by your decision or a replan)")
         i["status"] = a.status
@@ -8703,6 +9341,28 @@ def cmd_issue(store: Store, a: argparse.Namespace) -> None:
         if a.status in ("done", "wontfix", "duplicate"):
             i["closed_at"] = now()
         changed.append("status")
+    if getattr(a, "schedule", None):
+        m = a.schedule
+        ms = store.milestones().get(m)
+        if ms is None:
+            fail(f"unknown milestone {m}")
+        if ms.get("gate") in ("passed", "skipped"):
+            fail(f"{m} is closed; schedule {a.id} in an open milestone")
+        if i.get("type") == "reminder":
+            fail(f"{a.id} is a reminder: it is never scheduled (it shows in Needs you on {i.get('remind_on')})")
+        if i["status"] == "parked":
+            i["status"] = "open"
+        if i["status"] != "open":
+            fail(f"{a.id} is {i['status']}; only an open or parked issue is scheduled")
+        if i.get("class") in ("expedite", "change") or i.get("type") == "change":
+            fail(f"{a.id} is {i.get('class')}: it goes through /dev-kit:issue {a.id} (hotfix lane or the PRD)")
+        info = buffer_info(store, m)
+        if info["free"] <= 0 and not a.force_buffer:
+            fail(f"the issue buffer of {m} is full ({info['used']} of {info['capacity']}); --force-buffer to go over it")
+        tid = task_for_issue(store, a.id, m, None)
+        if ms.get("frozen_at"):
+            store.tasks()[tid]["scope_after_freeze"] = True
+        changed.append(f"scheduled in {m} as {tid}")
     if a.link:
         if a.link not in store.tasks():
             fail(f"unknown task {a.link}")
@@ -8722,7 +9382,7 @@ def planned_count(store: Store, m: str) -> int:
 
 
 def queue(store: Store, classes: tuple[str, ...]) -> list[str]:
-    q = [k for k, v in issues(store).items() if v["status"] == "open" and v.get("class") in classes]
+    q = [k for k, v in issues(store).items() if pullable(v) and v.get("class") in classes]
     return sorted(q, key=lambda k: (CLASS_RANK.get(issues(store)[k]["class"], 5), SEV_RANK.get(issues(store)[k].get("severity"), 4),
                                     issues(store)[k]["created_at"], k))
 
@@ -8843,7 +9503,7 @@ def queue_needs(store: Store) -> list[dict]:
     queue, sent only by the user) and issues aging without being scheduled. Nothing here changes the plan."""
     cfg = queue_cfg(store.state)
     iss = issues(store)
-    waiting = [k for k, v in iss.items() if v["status"] in ("open", "scheduled")]
+    waiting = [k for k, v in iss.items() if v["status"] in ("open", "scheduled") and v.get("type") != "reminder"]
     remaining = sum(1 for v in store.tasks().values() if v["status"] not in FINISHED)
     out: list[dict] = []
     over_pct = remaining and len(waiting) * 100 > cfg["limit_pct_remaining"] * remaining
@@ -8862,7 +9522,12 @@ def queue_needs(store: Store) -> list[dict]:
         out.append({"kind": "maintenance_ready", "count": len(md["issues"]) + len(md["left"]), "milestone": md["milestone"],
                     "release": md["release"], "issues": md["issues"]})
     closed = [v.get("passed_at") for v in store.milestones().values() if v.get("gate") in ("passed", "skipped")]
+    today = _clock().strftime("%Y-%m-%d")
     for k, v in sorted(iss.items()):
+        if v.get("type") == "reminder":
+            if v["status"] == "open" and str(v.get("remind_on") or "9999") <= today:
+                out.append({"kind": "reminder_due", "issue": k, "remind_on": v.get("remind_on"), "actions": ["done", "park"]})
+            continue
         if v["status"] != "open" or v.get("class") in ("expedite", "change"):
             continue
         base = v.get("closed_milestones_at_creation")
@@ -8878,7 +9543,7 @@ def backlog_data(store: Store) -> dict:
     cur = current_milestone(store)
     hot_open = [k for k, v in ts.items() if v.get("lane") == "hotfix" and v["status"] not in FINISHED]
     hot_in_cur = sum(1 for v in ts.values() if v.get("lane") == "hotfix" and v["milestone"] == cur)
-    q = {c: [k for k, v in iss.items() if v["status"] == "open" and v.get("class") == c] for c in ISSUE_CLASSES}
+    q = {c: [k for k, v in iss.items() if pullable(v) and v.get("class") == c] for c in ISSUE_CLASSES}
     pending = {}
     for m in store.milestone_order():
         rows = [{"task": k, "status": v["status"], "type": v["type"], "lane": v.get("lane"), "title": v["title"],
@@ -9285,6 +9950,25 @@ def cmd_xref(store: Store, a: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def record_review_sections(store: Store, target: str) -> dict | None:
+    """Record the sections of a document review round in the ledger (ok, or findings where a finding's line falls),
+    with the context the round's `ledger sections` used: a skipped `record-sections` left no record, and the next
+    round listed all 146 sections as changed (3.41.0)."""
+    ctx = _read_json(store.dev / "reviews" / target / "sections-context.json")
+    files = ctx.get("files") or [f".dev/{x}" for n in REVIEW_ARTIFACTS.get(target, []) for x in ARTIFACT_FILES[n] if "*" not in x]
+    lines: dict[str, list[int]] = {}
+    fpath = store.dev / "reviews" / target / "findings.json"
+    if fpath.exists():
+        with contextlib.suppress(SystemExit):
+            for ref in _finding_refs(store, [str(fpath)]):
+                if isinstance(ref.get("line"), int):
+                    lines.setdefault(_norm_rel(store, ref["file"]), []).append(ref["line"])
+    try:
+        return led.section_record(store.dev, store.root, target, files, ctx.get("context") or [], ctx.get("salt") or [], lines)
+    except (OSError, ValueError):
+        return None
+
+
 def cmd_review(store: Store, a: argparse.Namespace) -> None:
     """Record the outcome of a pre-implementation or documentation review (prd, design, plan, docs, ...)."""
     store.load()
@@ -9314,8 +9998,19 @@ def cmd_review(store: Store, a: argparse.Namespace) -> None:
         r["forced"] = True
     if a.value == "pass" and a.name in REVIEW_ARTIFACTS:
         r["hashes"] = {x: artifact_hash(store, x) for x in REVIEW_ARTIFACTS[a.name] if artifact_hash(store, x)}
+    if a.value in ("pass", "fail") and a.name in REVIEW_ARTIFACTS:
+        # the version reviewed as git and shasum know it (the hashes above are normalized and match no file), so the
+        # previous reviewed version can be found again (3.41.0)
+        r["reviewed_sha"] = _git(store, "rev-parse", "HEAD")
+        r["files_sha256"] = {str(p.relative_to(store.root)): hashlib.sha256(p.read_bytes()).hexdigest()
+                             for n in REVIEW_ARTIFACTS[a.name] for p in artifact_paths(store, n)}
     if a.count_run:
-        r["rounds"] = int(r.get("rounds", 0)) + 1
+        # one count with the round folders the skill made (raw/round-<n>): they disagreed when a run was not counted
+        rdir = store.dev / "reviews" / a.name / "raw"
+        folders = [int(m.group(1)) for d in (rdir.glob("round-*") if rdir.is_dir() else []) if (m := re.fullmatch(r"round-(\d+)", d.name))]
+        r["rounds"] = max(int(r.get("rounds", 0)) + 1, max(folders, default=0))
+        if a.value in ("pass", "fail") and a.name in REVIEW_ARTIFACTS:
+            record_review_sections(store, a.name)
     r["at"] = now()
     cp = open_checkpoint(store, a.name) if a.value == "pass" and a.name in CHECKPOINT_TARGETS else None
     store.save()
@@ -9607,6 +10302,7 @@ GITIGNORE_BEGIN = "# >>> dev-kit: machine-local files (managed by dev_state.py; 
 GITIGNORE_END = "# <<< dev-kit"
 GITIGNORE_RULES = [
     "run/", "preview/", "tmp/", "backup/",        # board, locks, slots, skill stack, PIDs; local preview; scratch; backups
+    "bin/",                                        # the `dev` entry point with this machine's kit path (3.41.0)
     "telemetry-session", "telemetry.jsonl",        # the session id and the raw session log (exports go to feedback/)
     "tips-seen.json", "state.json.bak",            # per-user tips; the previous copy of state.json
     "costs/*", "!costs/prices.json",               # usage caches rebuilt from the transcripts; the prices you edit are kept
@@ -9932,7 +10628,7 @@ def lifecycle(store: Store) -> dict:
                       "done": sum(1 for v in live if v["status"] == "done"), "total": len(live),
                       "started": any(v["status"] in ("done", "in_progress") for v in live)})
     train = pending_release(store, mlist)
-    queue = sorted(k for k, v in issues(store).items() if v.get("status") == "open")
+    queue = sorted(k for k, v in issues(store).items() if pullable(v))
     planned = any(x["total"] for x in mlist)
     maintenance = (store.state.get("brownfield") or {}).get("mode") == "maintenance"
     open_ms = [x["id"] for x in mlist if x["state"] == "open"]
@@ -10811,6 +11507,8 @@ def cmd_status(store: Store, a: argparse.Namespace) -> None:
             elif n["kind"] == "maintenance_ready":
                 print(f"Needs you: {n['count']} queued issue(s) and no open milestone · open maintenance {n['milestone']}"
                       + (f" ({n['release']})" if n["release"] else "") + " with /dev-kit:issue --maintenance")
+            elif n["kind"] == "reminder_due":
+                print(f"Needs you: reminder {n['issue']} is due ({n['remind_on']}) · `issue {n['issue']} --status done` when handled")
             else:
                 print(f"Needs you: {n['issue']} waited {n['milestones']} closed milestones · schedule it next, park it or wontfix")
     for n in checkpoint_needs(store) + debt_needs(store):
@@ -11547,7 +12245,9 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("contrast"); s.set_defaults(fn=cmd_contrast)
     s.add_argument("--spec"); s.add_argument("--pairs"); s.add_argument("--json", action="store_true"); s.add_argument("--strict", action="store_true")
     s = sub.add_parser("lock"); s.set_defaults(fn=cmd_lock)
-    s.add_argument("action", choices=["acquire", "release", "status"]); s.add_argument("name", nargs="?")
+    s.add_argument("action", choices=["acquire", "release", "status", "run"]); s.add_argument("name", nargs="?")
+    s.add_argument("--pid", help="acquire: the holder's process; its lock is taken over once it is gone")
+    s.add_argument("--cmd", help="run: the command to hold the lock for")
     s.add_argument("--holder"); s.add_argument("--ttl", type=float, default=30); s.add_argument("--wait", type=float, default=0)
     s.add_argument("--note"); s.add_argument("--force", action="store_true"); s.add_argument("--json", action="store_true")
     s = sub.add_parser("next"); s.set_defaults(fn=cmd_next)
@@ -11596,10 +12296,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("challenge"); s.set_defaults(fn=cmd_challenge); s.add_argument("action", choices=["record"])
     s.add_argument("milestone"); s.add_argument("--from", dest="from_file", required=True)
-    s = sub.add_parser("slot"); s.set_defaults(fn=cmd_slot); s.add_argument("action", choices=["open", "close", "show", "check", "apply", "list"])
+    s = sub.add_parser("slot"); s.set_defaults(fn=cmd_slot); s.add_argument("action", choices=["open", "close", "show", "check", "apply", "list", "widen"])
     s.add_argument("n", type=int, nargs="?"); s.add_argument("--task"); s.add_argument("--agent"); s.add_argument("--allow", action="append")
     s.add_argument("--since"); s.add_argument("--cwd"); s.add_argument("--worktree", action="store_true")
     s.add_argument("--remove", action="store_true")
+    s.add_argument("--dev", choices=["apply", "discard"], help="apply: the worktree's other .dev/ changes reach the main checkout too; discard: drop them")
+    s.add_argument("--files", help="widen: comma-separated paths the fence takes in"); s.add_argument("--reason", help="widen: why")
+    s = sub.add_parser("git-unlock"); s.set_defaults(fn=cmd_git_unlock)
     s = sub.add_parser("reconcile"); s.set_defaults(fn=cmd_reconcile); s.add_argument("--milestone"); s.add_argument("--since")
     s.add_argument("--reason"); s.add_argument("--adopt"); s.add_argument("--force", action="store_true")
     s.add_argument("--json", action="store_true")
@@ -11616,7 +12319,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("audit-brief"); s.set_defaults(fn=cmd_audit_brief); s.add_argument("milestone"); s.add_argument("agent")
     s.add_argument("--round", type=int)
     s = sub.add_parser("qa-baseline"); s.set_defaults(fn=cmd_qa_baseline); s.add_argument("milestone")
-    s.add_argument("--timeout", type=int, default=600, help="seconds per command (default 600)")
+    s.add_argument("--timeout", type=int, help="seconds per command (default: the exit_check's own timeout, else autonomy.quality.watchdog.check_timeout_min)")
+    s.add_argument("--full", action="store_true", help="run every exit_check command, even one whose [paths: …] did not change")
     s = sub.add_parser("adhoc"); s.set_defaults(fn=cmd_adhoc); s.add_argument("--days", type=int, help="only the last N days")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("get"); s.set_defaults(fn=cmd_get); s.add_argument("paths", nargs="+", metavar="PATH")
@@ -11639,6 +12343,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--timeout", type=int, default=300, help="seconds per check (default 300)")
     s.add_argument("--no-checks", action="store_true", help="the checks already ran (as a job)")
     s.add_argument("--allow-shared", action="store_true", help="the task is about CHANGELOG.md or README.md itself")
+    s.add_argument("--dev", choices=["apply", "discard"], help="the worktree's .dev/ changes outside the task's own (apply or discard them)")
+    s.add_argument("--widen", action="store_true", help="files changed outside the fence join it (with the operator's yes), then land goes on")
     s = sub.add_parser("qa-close"); s.set_defaults(fn=cmd_qa_close); s.add_argument("milestone")
     s.add_argument("--round", type=int, required=True); s.add_argument("--include", help="more finding ids to turn into fix tasks")
     s.add_argument("--placeholder-invalid", action="store_true", help="record a blocking placeholder for a result still invalid")
@@ -11703,6 +12409,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--sha"); s.add_argument("--command"); s.add_argument("--passed", type=int); s.add_argument("--failed", type=int)
     s.add_argument("--coverage", type=float); s.add_argument("--duration", type=float); s.add_argument("--paths")
     s.add_argument("--from-job", help="record: read the counts, command and duration from this job's log")
+    s.add_argument("--flaky", help="record: comma-separated tests that failed in the full run and passed run again alone (each becomes an issue)")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("verify"); s.set_defaults(fn=cmd_verify)
     s.add_argument("action", choices=["status", "due", "bisect"]); s.add_argument("--boundary", action="store_true",
@@ -11778,12 +12485,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--class", dest="cls", required=True); s.add_argument("--severity"); s.add_argument("--effort")
     s.add_argument("--affects"); s.add_argument("--origin", default="user"); s.add_argument("--acceptance", action="append")
     s.add_argument("--note"); s.add_argument("--force", action="store_true")
+    s.add_argument("--remind-on", help="--type reminder: the day it shows in Needs you (YYYY-MM-DD); a reminder is never pulled")
     s.add_argument("--files", help="comma-separated: the files the fix will touch (its task's files:, the fence)")
     s.add_argument("--force-class", metavar="REASON", help="keep a class the severity does not suggest (§15), with the reason")
     s = sub.add_parser("issue"); s.set_defaults(fn=cmd_issue); s.add_argument("id")
     s.add_argument("--status"); s.add_argument("--class", dest="cls"); s.add_argument("--severity"); s.add_argument("--effort")
     s.add_argument("--force-class", metavar="REASON")
     s.add_argument("--link"); s.add_argument("--duplicate-of"); s.add_argument("--note"); s.add_argument("--files")
+    s.add_argument("--schedule", metavar="M", help="schedule the issue in an open milestone now (a task is created)")
+    s.add_argument("--force-buffer", action="store_true", help="--schedule: go over the milestone's issue buffer")
     s = sub.add_parser("pull-issues"); s.set_defaults(fn=cmd_pull_issues); s.add_argument("milestone"); s.add_argument("--dry-run", action="store_true")
     s = sub.add_parser("cooldown"); s.set_defaults(fn=cmd_cooldown); s.add_argument("milestone"); s.add_argument("--dry-run", action="store_true")
     s = sub.add_parser("backlog"); s.set_defaults(fn=cmd_backlog)
@@ -11811,9 +12521,44 @@ MUTATING = frozenset({
 })
 
 
+SHIM = """#!/bin/sh
+# dev-kit entry point, rewritten by every dev_state.py run (do not edit; machine-local, git-ignored).
+# Usage: .dev/bin/dev <script> <args>, e.g. `.dev/bin/dev state status --short` runs dev_state.py.
+# Project wrappers, hooks and scripts call this instead of a kit path, which changes with every plugin update.
+KIT="{kit}"
+if [ ! -f "$KIT/dev_state.py" ]; then
+  # that version was removed by an update: take the newest dev-kit installed
+  for d in $(ls -d "$HOME"/.claude/plugins/cache/*/dev-kit/*/skills/core/scripts 2>/dev/null | sort -V); do
+    [ -f "$d/dev_state.py" ] && KIT="$d"
+  done
+fi
+if [ $# -eq 0 ]; then echo "$KIT"; exit 0; fi
+s="$1"; shift
+exec python3 -I "$KIT/dev_${{s#dev_}}.py" "$@"
+"""
+
+
+def refresh_shim(store: Store) -> None:
+    """Keep .dev/bin/dev pointing at the kit that runs now: after a plugin update the old version's folder goes away,
+    and wrappers that named it failed with "No such file" (3.41.0)."""
+    if not (store.dev / "state.json").exists():
+        return
+    p = store.dev / "bin" / "dev"
+    text = SHIM.format(kit=str(Path(__file__).resolve().parent))
+    with contextlib.suppress(OSError):
+        if not p.exists() or p.read_text(encoding="utf-8") != text:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(p, text)
+            p.chmod(0o755)
+        gi = p.parent / ".gitignore"  # ignored in projects whose .dev/.gitignore predates bin/
+        if not gi.exists():
+            gi.write_text("*\n", encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     store = Store(find_root(args.root))
+    refresh_shim(store)
     if args.fn in MUTATING:
         with store.transaction():
             args.fn(store, args)

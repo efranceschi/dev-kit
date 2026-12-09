@@ -39,7 +39,7 @@ Scoring rule (reproducible, no judgement involved)
           finding another role or model disputed with evidence does not score and gets no fix task (listed as
           "disputed"), except a critical security finding, which keeps blocking; refine rewrites the severity;
           a challenge holds only while the files it judged are unchanged
-  exit_check: spec-tracer's "exit_check" {"result": "pass"|"fail", "checks": [...]} becomes "exit"; a fail fails
+  exit_check: spec-tracer's "exit_check" {"result": "pass"|"fail"|"pending", "checks": [...]} becomes "exit"; a fail fails
           the verdict (never a partial score)
   overall = weighted average of the dimensions that ran (weights from .dev/state.json autonomy.quality.weights)
 
@@ -440,13 +440,16 @@ def evaluate(inputs: list[Path], quality: dict, kind: str, scope: str, previous:
         entry["stats"] = data.get("stats", {})
         ec = data.get("exit_check")
         if ec is not None:  # the milestone's exit check, run by spec-tracer: pass or fail, never a partial score
-            if not isinstance(ec, dict) or ec.get("result") not in ("pass", "fail"):
-                problems.append(f"{path.name}: exit_check must be {{\"result\": \"pass\"|\"fail\", \"checks\": [...]}}")
+            if not isinstance(ec, dict) or ec.get("result") not in ("pass", "fail", "pending"):
+                problems.append(f"{path.name}: exit_check must be {{\"result\": \"pass\"|\"fail\"|\"pending\", \"checks\": [...]}}")
                 exit_res = {"result": "fail", "checks": [], "invalid": True}
             else:
                 checks = [c for c in ec.get("checks") or [] if isinstance(c, dict)]
-                bad = ec["result"] == "fail" or any(c.get("result") != "pass" for c in checks)
-                exit_res = {"result": "fail" if bad else "pass", "checks": checks}
+                bad = ec["result"] == "fail" or any(c.get("result") not in ("pass", "pending") for c in checks)
+                # pending: the baseline had no run of the exit check on the audited commit yet (it lags a long exit
+                # check); never a pass, never a fix task: qa-close asks to resume spec-tracer (3.41.0)
+                wait = ec["result"] == "pending" or any(c.get("result") == "pending" for c in checks)
+                exit_res = {"result": "fail" if bad else "pending" if wait else "pass", "checks": checks}
             exits.append(exit_res)
         for pv in data.get("previous") or []:
             if isinstance(pv, dict) and pv.get("id"):
@@ -530,8 +533,11 @@ def evaluate(inputs: list[Path], quality: dict, kind: str, scope: str, previous:
         reasons.append(f"overall {overall} < {cut}")
     exit_res = None
     if exits:
-        exit_res = {"result": "fail" if any(e["result"] == "fail" for e in exits) else "pass",
+        exit_res = {"result": "fail" if any(e["result"] == "fail" for e in exits)
+                    else "pending" if any(e["result"] == "pending" for e in exits) else "pass",
                     "checks": [c for e in exits for c in e["checks"]]}
+        if exit_res["result"] == "pending":
+            reasons.append("exit_check pending: the baseline has no exit-check run on the audited commit yet")
         if exit_res["result"] == "fail":
             failed = [str(c.get("check")) for c in exit_res["checks"] if c.get("result") != "pass"]
             reasons.append("exit_check failed" + (f": {', '.join(failed)}" if failed else ""))
