@@ -44,6 +44,8 @@ class QaBase(Base):
 
 class TestQaPlan(QaBase):
     def test_selects_the_auditors_from_the_changed_files_and_says_why(self) -> None:
+        # M1 is the last gate of R1, which would add the release sweep (test_release_reuse.py): the table alone here
+        self.ds("set", "autonomy.incremental.release_on_last_gate", "false")
         self.milestone_work({"src/a.py": "a = 2\n", "package.json": "{}\n", "src/App.tsx": "export const A = 1\n",
                              "db/schema.prisma": "model T { id Int }\n"})
         plan = self.plan()

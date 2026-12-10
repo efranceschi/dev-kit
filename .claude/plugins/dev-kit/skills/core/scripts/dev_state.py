@@ -250,7 +250,10 @@ DEFAULT_AUTONOMY = {
     "task_checks": "ui",
     # Incremental work (conventions.md §18): reuse verified units whose inputs did not change. spot_check_pct of the
     # reused units is re-verified each round; full_on_last_gate turns the cache off for the last milestone gate.
-    "incremental": {"enabled": True, "spot_check_pct": 10, "full_on_last_gate": False},
+    # release_on_last_gate: the last gate of a planned release also runs the release sweep, which the release audit
+    # keeps while only docs change before it; deps_reuse_days: how old a kept deps-auditor result may be (3.41.0).
+    "incremental": {"enabled": True, "spot_check_pct": 10, "full_on_last_gate": False, "release_on_last_gate": True,
+                    "deps_reuse_days": 7},
     # When implement runs the full suite (conventions.md §18): per_task = after every merged task | per_batch = after
     # each parallel batch, every batch_size tasks, at the end of a run and when the milestone's tasks are done |
     # per_milestone = only when the milestone's tasks are done. Every merge still runs lint, type-check and the task's
@@ -644,12 +647,15 @@ def check_autonomy_field(field: str, val: object) -> object:
         if val not in ON_PARK:
             fail(f"autonomy.on_park must be one of {', '.join(ON_PARK)}")
     elif field == "incremental":
-        if not isinstance(val, dict) or set(val) - {"enabled", "spot_check_pct", "full_on_last_gate"}:
-            fail("autonomy.incremental must be an object with enabled, spot_check_pct, full_on_last_gate")
+        if not isinstance(val, dict) or set(val) - {"enabled", "spot_check_pct", "full_on_last_gate", "release_on_last_gate", "deps_reuse_days"}:
+            fail("autonomy.incremental must be an object with enabled, spot_check_pct, full_on_last_gate, release_on_last_gate, deps_reuse_days")
+        if "deps_reuse_days" in val and (not isinstance(val["deps_reuse_days"], int) or isinstance(val["deps_reuse_days"], bool)
+                                         or not 0 <= val["deps_reuse_days"] <= 30):
+            fail("autonomy.incremental.deps_reuse_days must be a whole number of days between 0 and 30")
         if "spot_check_pct" in val and (not isinstance(val["spot_check_pct"], (int, float)) or isinstance(val["spot_check_pct"], bool)
                                         or not 0 <= val["spot_check_pct"] <= 100):
             fail("autonomy.incremental.spot_check_pct must be a number between 0 and 100")
-        for k in ("enabled", "full_on_last_gate"):
+        for k in ("enabled", "full_on_last_gate", "release_on_last_gate"):
             if k in val and not isinstance(val[k], bool):
                 fail(f"autonomy.incremental.{k} must be true or false")
     elif field == "task_checks":
@@ -5919,19 +5925,65 @@ def docs_review_current(store: Store) -> str | None:
     return f"review docs passed at {r['at']} ({r.get('score')}) on the docs as they are now"
 
 
+def release_base_of(store: Store, mids: list[str]) -> str:
+    """The commit before everything a release brings: the oldest base of its milestones."""
+    order = (_git(store, "rev-list", "HEAD") or "").split()
+    pos = {x: i for i, x in enumerate(order)}
+    return max((milestone_base(store, x) for x in mids), key=lambda x: pos.get(x, len(order)))
+
+
+def release_sweep_of(store: Store, m: str) -> tuple[str, list[str]] | None:
+    """(release, its milestones) when the gate of `m` is the last gate of a planned release (every other milestone of it
+    passed or skipped its gate, the release not shipped yet): that gate also runs the release sweep (3.41.0), and the
+    release audit keeps its results while only docs change before it. Off with autonomy.incremental.release_on_last_gate."""
+    inc = (store.state.get("autonomy") or {}).get("incremental") or {}
+    if inc.get("release_on_last_gate") is False:
+        return None
+    rid = release_of(store, m)
+    if not rid:
+        return None
+    if any(r.get("release") == rid for r in store.state.get("releases") or []):
+        return None
+    mids = next((list(r.get("milestones") or []) for r in store.state.get("release_plan") or [] if r.get("id") == rid), [])
+    ms = store.milestones()
+    if any((ms.get(x) or {}).get("gate") not in ("passed", "skipped") for x in mids if x != m and x in ms):
+        return None
+    return rid, [x for x in mids if x in ms]
+
+
+REUSE_CONTEXT_SKIP = {".dev/plan.md"}  # tasks move in plan.md every day; the ACs a release must meet live in prd.md
+
+
 def release_gate_reuse(store: Store, rel_ms: list[str], head: str) -> dict[str, tuple[str, str, list[str]]]:
-    """The release audit reuses the gate (3.32.0) only when it would read the very code the gate read: the release holds
-    one milestone, the gate's last round audited a commit with every change since in docs only (README, CHANGELOG,
-    docs/, *.md), and the gate passed. Then the code auditors' raw results of that round stand for the release
-    ({agent: (raw file, why)}); docs-reviewer always runs, the docs being what changed. Anything else: the full sweep."""
-    if len(rel_ms) != 1:
+    """The release audit reuses a gate only when it would read the very code the gate read ({agent: (raw file, why,
+    docs changed since)}); docs-reviewer always runs, the docs being what changed. Two cases: the last gate of the
+    release ran the release sweep (3.41.0: release auditors on every file the release brings, no cache), or the
+    release holds one milestone (3.32.0). Either way the gate passed on a commit with every change since in docs only
+    (README, CHANGELOG, docs/, *.md), and an auditor is kept only while its context (.dev/prd.md, architecture.md, the
+    UI specs) is unchanged; deps-auditor only while its result is younger than autonomy.incremental.deps_reuse_days
+    (default 7: advisories appear without any code change). Anything else: the full sweep."""
+    if not rel_ms:
         return {}
-    m = rel_ms[0]
-    if store.milestones().get(m, {}).get("gate") != "passed":
-        return {}
-    try:
-        gp = latest_qa_plan(store, m, None)
-    except SystemExit:
+    ms = store.milestones()
+    src_m, gp, sweep = None, {}, False
+    for m in reversed(rel_ms):
+        try:
+            p = latest_qa_plan(store, m, None) if list((store.dev / "qa" / m).glob("plan-round-*.json")) else {}
+        except SystemExit:
+            p = {}
+        rs = p.get("release_sweep") or {}
+        if rs and set(rs.get("milestones") or []) >= set(rel_ms):
+            src_m, gp, sweep = m, p, True
+            break
+    if not sweep:
+        if len(rel_ms) != 1:
+            return {}
+        src_m = rel_ms[0]
+        try:
+            gp = latest_qa_plan(store, src_m, None)
+        except SystemExit:
+            return {}
+    if (ms.get(src_m) or {}).get("gate") != "passed":
         return {}
     since = gp.get("audited_commit")
     if not since or _git(store, "merge-base", "--is-ancestor", since, head) is None:
@@ -5939,11 +5991,27 @@ def release_gate_reuse(store: Store, rel_ms: list[str], head: str) -> dict[str, 
     diff = (_git(store, "diff", "--name-only", since, head, "--", ".", ":(exclude).dev") or "").split()
     if any(not DOC_ONLY_RE.search(f) for f in diff):
         return {}
+    inc = (store.state.get("autonomy") or {}).get("incremental") or {}
+    try:
+        age_d = (datetime.now(timezone.utc) - datetime.fromisoformat(str(gp.get("at")).replace("Z", "+00:00"))).total_seconds() / 86400
+    except ValueError:
+        age_d = 1e9
+    rows = {r["agent"]: r for r in gp.get("auditors") or []}
+    how = (f"the last gate of {gp['release_sweep'].get('release')} ({src_m}) ran the release sweep on {since[:7]}" if sweep
+           else f"the gate of {src_m} audited the same code on {since[:7]}") + " (only docs changed since)"
     out = {}
     for ag in qaprep.RELEASE_AUDITORS:
-        p = store.dev / "qa" / m / "raw" / f"{ag}.json"
-        if ag != "docs-reviewer" and p.exists():
-            out[ag] = (str(p), f"the gate of {m} audited the same code on {since[:7]} (only docs changed since)", diff)
+        p = store.dev / "qa" / src_m / "raw" / f"{ag}.json"
+        if ag == "docs-reviewer" or not p.exists():
+            continue
+        if sweep and not (rows.get(ag) or {}).get("release_sweep"):
+            continue
+        ctx = [c for c in qaprep.CONTEXT.get(ag, []) if c not in REUSE_CONTEXT_SKIP]
+        if ctx and (_git(store, "diff", "--name-only", since, "--", *ctx) or "").strip():
+            continue  # what it checks the code against changed (an AC, the architecture)
+        if ag == "deps-auditor" and age_d > float(inc.get("deps_reuse_days", 7)):
+            continue
+        out[ag] = (str(p), how, diff)
     return out
 
 
@@ -5983,10 +6051,7 @@ def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
     if not head:
         fail("qa-plan needs a git repository with at least one commit")
     if rel:
-        order = (_git(store, "rev-list", "HEAD") or "").split()
-        pos = {x: i for i, x in enumerate(order)}
-        bases = [milestone_base(store, x) for x in rel_ms]
-        base = max(bases, key=lambda x: pos.get(x, len(order)))  # the oldest: everything the release brings
+        base = release_base_of(store, rel_ms)  # the oldest: everything the release brings
     else:
         base = milestone_base(store, m)
     changed = changed_since(store, base)
@@ -6008,6 +6073,22 @@ def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
                                          only=_csv(a.only) or None)
         except ValueError as e:
             fail(str(e))
+    # the last gate of a planned release is also its release sweep (3.41.0): the release auditors read every file the
+    # release brings with no cache, and `release` keeps their results while only docs change before it
+    sweep = None if (rel or a.only) else release_sweep_of(store, m)
+    sweep_agents: set[str] = set()
+    rel_changed: list[str] = []
+    if sweep:
+        rel_changed = changed_since(store, release_base_of(store, sweep[1]))
+        has_db = qaprep.has_db(store.root, tracked)
+        have = {x["agent"] for x in sel}
+        for ag in qaprep.RELEASE_AUDITORS:
+            if ag == "docs-reviewer" or (ag == "data-reviewer" and not has_db):
+                continue  # the docs are written after the gate; release §4 reviews them
+            sweep_agents.add(ag)
+            if ag not in have:
+                sel.append({"agent": ag, "why": f"release sweep of {sweep[0]}"})
+        skipped = [x for x in skipped if x["agent"] not in sweep_agents]
     qa = store.dev / "qa" / m
     raw = qa / "raw"
     (qa / "plans").mkdir(parents=True, exist_ok=True)
@@ -6055,6 +6136,14 @@ def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
     for x in agents:
         if x not in actions:
             actions[x] = ("keep", "already delivered on this commit") if x in keep else ("spawn", "first round" if n == 1 else "re-run")
+    if sweep and n > 1:
+        try:
+            prev_rows = {r["agent"]: r for r in json.loads(qa_plan_path(store, m, n - 1).read_text(encoding="utf-8")).get("auditors") or []}
+        except (OSError, json.JSONDecodeError):
+            prev_rows = {}
+        for x in sweep_agents & set(agents):
+            if actions[x][0] != "spawn" and not (prev_rows.get(x) or {}).get("release_sweep"):
+                actions[x] = ("spawn", f"release sweep of {sweep[0]}: its last result read only this milestone")
     rows, slot = [], 0
     inc = (store.state.get("autonomy") or {}).get("incremental") or {}
     last_gate = bool(inc.get("full_on_last_gate")) and list(store.milestones())[-1] == m
@@ -6079,17 +6168,19 @@ def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
                     atomic_write(p, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
             except (OSError, json.JSONDecodeError):
                 row["action"], row["action_why"] = "spawn", "no previous result to carry"
+        if ag in sweep_agents:
+            row["release_sweep"] = sweep[0]
         if row["action"] == "spawn":
             slot += 1
             row["slot"] = slot
-            files = dimension_files(ag, changed)
+            files = dimension_files(ag, rel_changed if ag in sweep_agents else changed)
             if files:
                 lst = qa / "plans" / f"files-{dim}.txt"
                 atomic_write(lst, "\n".join(files) + "\n")
                 ctx = qaprep.checklist_paths(ag) + [c for c in qaprep.CONTEXT.get(ag, []) if (store.root / c).exists()]
                 ns = argparse.Namespace(action="plan", prefix=f"audit:{dim}", files=None, files_from=str(lst), context=",".join(ctx),
                                         salt=f"tier:{model}", shared=None, seed=f"{m}-r{n}", spot_pct=None, json=True,
-                                        no_cache=bool(a.full or a.no_cache or last_gate or rel), findings_from=None,
+                                        no_cache=bool(a.full or a.no_cache or last_gate or rel or ag in sweep_agents), findings_from=None,
                                         save=f".dev/qa/{m}/plans/audit-{dim}.json", key=None, ref=None, note=None, result=None, target=None)
                 out, err = _sub(store, cmd_ledger, ns)
                 if err:
@@ -6100,6 +6191,7 @@ def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
         rows.append(row)
     plan = {"milestone": m, "round": n, "audited_commit": head, "base": base, "changed": len(changed), "at": now(),
             **({"release_milestones": rel_ms} if rel else {}),
+            **({"release_sweep": {"release": sweep[0], "milestones": sweep[1], "changed": len(rel_changed)}} if sweep else {}),
             "brownfield_ref": bf.get("baseline_ref"), "high_risk_tasks": prof.get("high_risk_tasks") or [],
             "seams": prof.get("seams") or [], "max_heavy": max(1, (os.cpu_count() or 1) // 3),
             "budget_min": watchdog(store)["auditor_budget_min"], "full": bool(a.full), "auditors": rows, "skipped": skipped}
@@ -6111,6 +6203,9 @@ def cmd_qa_plan(store: Store, a: argparse.Namespace) -> None:
         print(json.dumps(plan, indent=2, ensure_ascii=False))
         return
     print(f"{m} QA round {n} on {head[:7]} ({len(changed)} changed file(s) since {base[:7]}); heavy auditors at most {plan['max_heavy']} at a time")
+    if sweep:
+        print(f"  last gate of {sweep[0]}: {', '.join(sorted(sweep_agents))} also run the release sweep ({len(rel_changed)} file(s) "
+              f"of {', '.join(sweep[1])}, no cache); the release audit keeps them while only docs change")
     for r in rows:
         print(f"  {r['action']:5} {r['agent']} ({r['why']}; {r['action_why']})"
               + (f" slot {r['slot']} · {r['model']}/{r['effort']} · {'after the baseline' if r['start'] == 'after_baseline' else 'at once'}"
@@ -6159,6 +6254,12 @@ def cmd_audit_brief(store: Store, a: argparse.Namespace) -> None:
     if m == "release":
         out += [f"Release audit of {', '.join(plan.get('release_milestones') or [])}: the full sweep (conventions.md §18), every "
                 "file the release brings, no reuse; every must-have AC must be complete"]
+    if row.get("release_sweep"):
+        rs = plan.get("release_sweep") or {}
+        out += [f"This round is also the release audit of {row['release_sweep']} ({', '.join(rs.get('milestones') or [])}): the "
+                "full sweep of your dimension (conventions.md §18), every file the release brings, no reuse"
+                + ("; every must-have AC of the release must be complete" if ag == "spec-tracer" else "")
+                + ". The release keeps this result while only docs change after the gate"]
     if ag == "spec-tracer" and m != "release":
         ec = ms.get("exit_check")
         out += [f"Exit check: {'; '.join(f'{k}: {v}' for k in EXIT_KINDS for v in (ec or {}).get(k, []))}" if ec
@@ -6242,8 +6343,8 @@ def cmd_qa_baseline(store: Store, a: argparse.Namespace) -> None:
     ec = ms.get("exit_check") or {}
     e2e = qaprep.arch_command(store.root, "e2e")
     smoke = qaprep.arch_command(store.root, "smoke")
-    checks = [(kind, cmd) for kind, cmd in arch_check_commands(store)
-              if not ((recs.get(f"{kind}:{sha}") or {}).get("result") == "ok")]
+    covered = {kind: check_covered(store, recs, kind, cmd, sha) for kind, cmd in arch_check_commands(store)}
+    checks = [(kind, cmd) for kind, cmd in arch_check_commands(store) if not covered.get(kind)]
     total = len(checks) + len(ec.get("cmd") or []) + (len(ec.get("e2e") or []) if e2e else 0) + (1 if smoke else 0)
     logs = qa / "baseline"
     for old in logs.glob("*.log") if logs.is_dir() else []:
@@ -6267,14 +6368,16 @@ def cmd_qa_baseline(store: Store, a: argparse.Namespace) -> None:
     smoke_phase = "post_deploy" if milestone_deployed(store, m) else "pre_deploy"
     for kind, cmd in arch_check_commands(store):
         key = f"{kind}:{sha}"
-        rec = recs.get(key)
-        if rec and rec.get("result") == "ok":
-            base[kind] = {"status": "pass", "command": cmd, "reused": True}
+        if covered.get(kind):
+            # a green run on this commit, or on an earlier one with only docs or .dev/ changed since (3.41.0)
+            base[kind] = {"status": "pass", "command": cmd, "reused": True,
+                          **({"reused_from": covered[kind]} if covered[kind] != sha else {})}
             continue
         res = run_one(kind, cmd, check_timeout_s(store, a, ec, None))
         base[kind] = res
         if res["status"] in ("pass", "fail"):
-            led.put(store.dev, key, led.fingerprint(store.root, [], [], []), "ok" if res["status"] == "pass" else "findings", None, cmd[:120])
+            led.put(store.dev, key, led.fingerprint(store.root, [], [], []), "ok" if res["status"] == "pass" else "findings", None, cmd[:120],
+                    toolchain=toolchain_fp(store, cmd))
     for kind in ("lint", "typecheck"):
         base.setdefault(kind, {"status": "n/a", "reason": f"no {kind} command in architecture.md §8"})
     runs = {"cmd": [], "e2e": []}
@@ -7559,6 +7662,76 @@ def test_runs_path(store: Store) -> Path:
     return store.dev / "run" / "test-runs.jsonl"
 
 
+# what a green run of the suite, lint or type-check covers: the code, not the kit's records, docs or markdown
+CODE_SCOPE = (".", ":(exclude).dev", ":(exclude)*.md", ":(exclude)docs")
+_TOOLCHAIN: dict[str, str] = {}
+
+
+def toolchain_fp(store: Store, command: str | None) -> str:
+    """A short fingerprint of the tools a check runs with (3.41.0): `--version` of the command's own program and of
+    python3 and node when installed. A green run recorded under another toolchain (an upgraded runtime on the same
+    machine) is not reused, even on the same code."""
+    first = ""
+    try:
+        words = shlex.split(command or "")
+    except ValueError:
+        words = (command or "").split()
+    for w in words:
+        if "=" in w and not w.startswith(("/", ".")):
+            continue  # an environment assignment before the program
+        first = Path(w).name
+        break
+    tools = sorted({t for t in (first, "python3", "node") if t and t not in ("sh", "bash", "env", "cd")})
+    key = ",".join(tools)
+    if key in _TOOLCHAIN:
+        return _TOOLCHAIN[key]
+    h = hashlib.sha256()
+    for t in tools:
+        exe = shutil.which(t)
+        if not exe:
+            continue
+        try:
+            r = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10, cwd=str(store.root))
+            ver = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()[:1]
+        except (OSError, subprocess.SubprocessError):
+            ver = []
+        h.update(f"{t}={ver[0] if ver else '?'}\n".encode())
+    _TOOLCHAIN[key] = h.hexdigest()[:12]
+    return _TOOLCHAIN[key]
+
+
+def run_covers(store: Store, sha: str, head: str, scope: list[str] | tuple[str, ...] | None = None) -> bool:
+    """Whether a run on `sha` stands for `head`: the same commit, or an ancestor with nothing changed in `scope`
+    (the code by default: .dev/, docs/ and markdown left out) up to it."""
+    if not sha or not head:
+        return False
+    if sha == head:
+        return True
+    if _git(store, "merge-base", "--is-ancestor", sha, head) is None:
+        return False
+    changed = _git(store, "diff", "--name-only", sha, head, "--", *(scope or CODE_SCOPE))
+    return changed is not None and not changed.strip()
+
+
+def check_covered(store: Store, recs: dict, kind: str, cmd: str, head: str) -> str | None:
+    """The commit of a green lint or type-check run (`<kind>:<sha>` in the ledger) that covers `head` with the same
+    command and toolchain, so a docs or .dev/ commit after the gate no longer runs them again (3.41.0). None: run it."""
+    own = recs.get(f"{kind}:{head}") or {}
+    if own.get("result") == "ok":
+        return head
+    tc = toolchain_fp(store, cmd)
+    cands = sorted(((k, r) for k, r in recs.items() if k.startswith(f"{kind}:") and r.get("result") == "ok"),
+                   key=lambda kr: str(kr[1].get("at") or ""), reverse=True)[:20]
+    for k, r in cands:
+        if r.get("note") and r["note"] != cmd[:120]:
+            continue
+        if r.get("toolchain") and r["toolchain"] != tc:
+            continue
+        if run_covers(store, k.split(":", 1)[1], head):
+            return k.split(":", 1)[1]
+    return None
+
+
 def suite_counts(log: str) -> tuple[int, int] | None:
     """(passed, failed) from the end of a test runner's output: pytest, unittest, jest/vitest, go test, cargo."""
     m = list(re.finditer(r"(?m)^Ran (\d+) tests? in", log))
@@ -7617,7 +7790,7 @@ def cmd_tests(store: Store, a: argparse.Namespace) -> None:
                  "green (--failed 0)")
         rec = {"sha": sha, "kind": a.kind, "command": (a.command or "")[:200], "passed": a.passed, "failed": a.failed,
                "coverage": a.coverage, "duration_s": a.duration, "dirty": bool(_tree_dirty(store)) if not a.sha else False,
-               "at": now(), **({"flaky": flaky[:50]} if flaky else {})}
+               "toolchain": toolchain_fp(store, a.command), "at": now(), **({"flaky": flaky[:50]} if flaky else {})}
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
@@ -7650,20 +7823,17 @@ def cmd_tests(store: Store, a: argparse.Namespace) -> None:
                 recs.append(json.loads(ln))
             except json.JSONDecodeError:
                 continue
-    scope = [x.strip() for x in (a.paths or "").split(",") if x.strip()] or [".", ":(exclude).dev", ":(exclude)*.md", ":(exclude)docs"]
+    scope = [x.strip() for x in (a.paths or "").split(",") if x.strip()] or list(CODE_SCOPE)
     for r in reversed(recs):
         # a run of the full suite ("all") covers any kind; a partial run covers only its own kind
         if r.get("failed") != 0 or r.get("dirty") or r.get("kind") not in (a.kind, "all"):
             continue
-        if r.get("sha") == head:
-            hit = {**r, "reused": True, "same_commit": True}
-        elif _git(store, "merge-base", "--is-ancestor", r["sha"], head) is not None:
-            changed = _git(store, "diff", "--name-only", r["sha"], head, "--", *scope)
-            if changed is None or changed:
-                continue
-            hit = {**r, "reused": True, "same_commit": False}
-        else:
+        # a run under another toolchain (python, node or the suite's own program upgraded) is not this code's run (3.41.0)
+        if r.get("toolchain") and r["toolchain"] != toolchain_fp(store, r.get("command")):
             continue
+        if not run_covers(store, str(r.get("sha") or ""), head, scope):
+            continue
+        hit = {**r, "reused": True, "same_commit": r.get("sha") == head}
         if a.json:
             print(json.dumps(hit))
         else:
@@ -10246,7 +10416,7 @@ def store_autonomy_object(auto: dict, top: str, obj: dict) -> None:
     elif top == "local_deploy":
         check_local_deploy(obj)
         obj = {**DEFAULT_AUTONOMY["local_deploy"], **obj}
-    elif top in ("cooldown", "quality"):
+    elif top in ("cooldown", "quality", "incremental"):
         check_autonomy_field(top, obj)
     elif top in ("queue", "milestone_size", "ci", "pipeline", "release_flags", "git", "verify"):
         obj = {**DEFAULT_AUTONOMY[top], **obj}
@@ -10867,24 +11037,35 @@ def cmd_release_check(store: Store, a: argparse.Namespace) -> None:
     green = None
     path = test_runs_path(store)
     if head and path.exists():
+        # the same rule as `tests lookup` (3.41.0): the last full run whose code is this commit's, docs and .dev/ aside
         for ln in reversed(path.read_text(encoding="utf-8").splitlines()):
             try:
                 r = json.loads(ln)
             except json.JSONDecodeError:
                 continue
             if r.get("kind") == "all" and not r.get("dirty") and r.get("sha"):
-                if r["sha"] == head or (_git(store, "diff", "--name-only", r["sha"], head, "--", ".", ":(exclude).dev") or "").strip() == "":
+                if run_covers(store, r["sha"], head):
                     green = int(r.get("failed") or 0) == 0
+                    if green and r.get("toolchain") and r["toolchain"] != toolchain_fp(store, r.get("command")):
+                        green = None  # green, but under another toolchain: run it again
                 break
     if green:
         ok.append("full suite: a green run covers this commit")
     else:
         missing.append("full suite: " + ("the last run on this code is red" if green is False else
                                          "no recorded run covers this commit: run it as the job release-suite"))
+    recs, notes = led.load(store.dev), []
+    for kind, cmd in arch_check_commands(store):
+        # never missing: `qa-baseline release` (step 4) reuses or runs them; said here so nobody runs them twice (3.41.0)
+        at = check_covered(store, recs, kind, cmd, head) if head else None
+        if at:
+            ok.append(f"{kind}: a green run covers this commit" + ("" if at == head else f" (from {at[:7]})"))
+        else:
+            notes.append(f"{kind}: no green run covers this commit; `qa-baseline release` runs it once")
     frags = [str(p.relative_to(store.root)) for d in RELEASE_FRAGMENT_DIRS for p in sorted((store.root / d).glob("*.md"))
              if (store.root / d).is_dir()]
     (missing if frags else ok).append("fragments " + (f"left: {', '.join(frags)} (run docs)" if frags else "merged"))
-    out = {"release": rel.get("release"), "milestones": ms, "ready": not missing, "missing": missing, "ok": ok}
+    out = {"release": rel.get("release"), "milestones": ms, "ready": not missing, "missing": missing, "ok": ok, "notes": notes}
     if a.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
@@ -10893,6 +11074,8 @@ def cmd_release_check(store: Store, a: argparse.Namespace) -> None:
             print(f"  missing: {x}")
         for x in ok:
             print(f"  ok: {x}")
+        for x in notes:
+            print(f"  note: {x}")
     sys.exit(0 if not missing else 1)
 
 

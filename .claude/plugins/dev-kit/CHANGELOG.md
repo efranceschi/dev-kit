@@ -2,6 +2,21 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.41.0 — 2026-12-10
+
+Closing a release no longer repeats what the last milestone gate already checked on the same code. The test suite was already reused (3.18.0). Lint and type-check, and above all the release audit, still ran a second time.
+
+### Changed
+- **The last gate of a planned release runs the release sweep** (`conventions.md` §18 rule 6, `autonomy.incremental.release_on_last_gate`, default true). When every other milestone of the release has passed its gate, `qa-plan` adds the release auditors to that gate: spec-tracer, security, ops, deps, data and performance. They read every file the release brings, with no cache (`release_sweep` in the plan, and a line in each brief). The milestone's own auditors keep the milestone scope. `docs-reviewer` stays at the release, because the docs are written after the gate.
+- **`qa-plan release` keeps that sweep** when the gate passed and only docs (README, CHANGELOG, `docs/`, `*.md`) changed since its audited commit. Only `docs-reviewer` runs, unless `review docs` already passed on these docs. Some results are never kept:
+  - an auditor whose context changed since (`.dev/prd.md` for spec-tracer, `architecture.md`, the UI specs), so a replanned AC is traced again;
+  - `deps-auditor` once its result is older than `autonomy.incremental.deps_reuse_days` (default 7), because advisories appear without any code change.
+  The single-milestone exception of 3.32.0 follows the same context and age rules. A fix round of the last gate spawns again any release auditor whose earlier result read only the milestone.
+- **Lint and type-check follow the suite's rule.** A green run on an earlier commit covers this one when only `.dev/`, `docs/` or `*.md` changed, with the same command and toolchain. Before, the run was keyed on the exact commit, so a docs commit after the gate ran both again. `qa-baseline` records `reused_from`. `release-check` lists them as notes, never as missing, and now uses the same rule as `tests lookup` for the suite: ancestry, docs left out, same toolchain.
+- **Test, lint and type-check runs record a toolchain fingerprint**: the `--version` of the command's program, python3 and node. A green run under another toolchain is not reused, even on the same code.
+- The build, the secret scan and the data smoke still run at every release, because they depend on the environment.
+- `set autonomy.incremental.<key>` now validates the key, as `quality` and `cooldown` already did.
+
 ## 3.40.0 — 2026-12-09
 
 A user ran the autopilot unattended for days (milestones M36 to M39 of a Databricks app, many parallel implementers, integration exit checks of 4 to 5 hours) and sent 17 problems with their causes. This version fixes the ones that lost work or recorded the wrong thing, makes long exit checks safe and incremental, and removes the friction of fences, worktrees, issues and document reviews. All 17 are addressed.

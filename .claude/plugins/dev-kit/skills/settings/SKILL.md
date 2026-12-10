@@ -31,7 +31,7 @@ The user never runs a script: this skill translates what they ask into the right
 | "one model for every task", "as before 1.32" | `autonomy.model_policy.risk_tiers` (`apply`, `suggest`, `off`) with `router.mode off` | `off` + `off` = the per-agent models of 1.31 |
 | "this signal is underrated (e.g. schema)" | `autonomy.model_policy.risk_weights` `{"schema": 3}` | §9 "Tier per task"; auth, external_send and schema stay ≥ 1 |
 | "more fix rounds", "stop reviews sooner" | `autonomy.max_fix_rounds_per_gate`, `autonomy.max_review_rounds` | 1–10 |
-| "do not reuse earlier audits", "check more of the reused work" | `autonomy.incremental.enabled`, `.spot_check_pct`, `.full_on_last_gate` | §18; reuse never closes findings, and release always audits everything |
+| "do not reuse earlier audits", "check more of the reused work", "audit the release again even if nothing changed" | `autonomy.incremental.enabled`, `.spot_check_pct`, `.full_on_last_gate`, `.release_on_last_gate` (the last gate of a planned release runs the release sweep, which the release keeps while only docs change; default true), `.deps_reuse_days` (0–30, default 7) | §18; reuse never closes findings, and the release sweep is read once, at the last gate or at the release |
 | "check each task more / less" | `autonomy.task_checks` (`ui`, `all`, `off`) | `off` keeps the implementer's self-check |
 | "run the whole test suite less / more often" | `autonomy.verify.full_suite` (`per_task`, `per_batch`, `per_milestone`), `autonomy.verify.batch_size` (1–50, default 4) | affected tests still run on every task; a red suite is bisected to its task |
 | "room for bugs in each milestone", "cool-down" | `autonomy.issue_buffer_pct` (0–50), `autonomy.cooldown` `{"enabled", "max_tasks"}` | §15 |
