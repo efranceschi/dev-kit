@@ -605,6 +605,7 @@
     "failing": "failing",
     "feature": "feature",
     "fix": "fix",
+    "approval reopened: {n} commit(s) since the submission": "approval reopened: {n} commit(s) since the submission",
     "fixes in {milestone}{v}": "fixes in {milestone}{v}",
     "fixes {v}/{n}": "fixes {v}/{n}",
     "floor · exit · cut-off": "floor · exit · cut-off",

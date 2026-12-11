@@ -1098,6 +1098,7 @@
       h("span", { text: x.at ? fmtDT(parseT(x.at)) : "" }),
       x.event === "rejected" && x.milestone ? h("span", { class: "sub", text: tr("fixes in {milestone}{v}", { milestone: x.milestone, v: (x.tasks || []).length ? `: ${x.tasks.join(", ")}` : "" }) }) : null,
       x.event === "submitted" && x.review_doc ? h("span", { class: "sub" }, docLink(x.review_doc, tr("Release review"))) : null,
+      x.event === "reopened" ? h("span", { class: "sub", text: tr("approval reopened: {n} commit(s) since the submission", { n: (x.commits || []).length }) }) : null,
       x.event === "released" && x.version ? h("span", { class: "sub", text: x.version }) : null));
     const docs = () => {
       const out = [];

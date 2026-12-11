@@ -2,6 +2,18 @@
 
 All notable changes to the dev-kit plugin. Versions follow `.claude-plugin/plugin.json`. Entries before 1.12.0 were reconstructed from the git history.
 
+## 3.42.0 — 2026-12-11
+
+An approved release could not take a correction. Once approved it sits in `deploying_prod`, and the release skill said to submit again when a commit landed outside `.dev/` after the submission, but `release-submit` refused ("R1 is deploying prod") and `release-decide --reject` refused too ("not awaiting approval"). The project had no way inside the kit to send a post-approval fix.
+
+### Changed
+- **`release-submit` reopens the approval of a release in `deploying_prod`** when a commit changed something outside `.dev/` since its submission. The release goes back to `awaiting_approval` and the user decides again. The earlier approval stays in the release's history as a `reopened` event (when it was approved, the commit it approved, its review and the commits that came after). With nothing changed outside `.dev/`, it still refuses and says the approved candidate stands.
+- `release-submit` records the submitted commit (`submitted_sha`). A release submitted before 3.42.0 has only its time, so the commits after that time count.
+- `lifecycle.release.changed_since_submit` lists those commits while the release is `deploying_prod`. The release skill reads it in its `deploying_prod` step: when it is not empty, it does not deploy the approved candidate, runs steps 1–5 and the release review on the new commit, and submits again. `conventions.md` §19 says the same.
+- `release-decide` on a release in `deploying_prod` points to `release-submit`.
+- Board: the release history shows the `reopened` event with the number of commits.
+- Tests: `test_release_reopen.py`.
+
 ## 3.41.0 — 2026-12-10
 
 Closing a release no longer repeats what the last milestone gate already checked on the same code. The test suite was already reused (3.18.0). Lint and type-check, and above all the release audit, still ran a second time.

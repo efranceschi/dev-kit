@@ -605,6 +605,7 @@
     "failing": "falhando",
     "feature": "funcionalidade",
     "fix": "correção",
+    "approval reopened: {n} commit(s) since the submission": "aprovação reaberta: {n} commit(s) desde a submissão",
     "fixes in {milestone}{v}": "correções em {milestone}{v}",
     "fixes {v}/{n}": "correções {v}/{n}",
     "floor · exit · cut-off": "piso · exit · nota de corte",

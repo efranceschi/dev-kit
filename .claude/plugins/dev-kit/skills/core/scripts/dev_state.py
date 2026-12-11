@@ -122,7 +122,8 @@ Subcommands
   tip CTX       one contextual tip (tips each show at most twice); tips [--reset] lists them all
   deploy [ENV]  record a deploy (--sha --status ok|failed|rolled_back [--milestone M] [--migration REV])
   preview M     record the local deploy of a milestone (--url --sha [--pid]) or --stopped
-  release-submit R  freeze a planned release for the user's approval (--review PATH): awaiting approval
+  release-submit R  freeze a planned release for the user's approval (--review PATH): awaiting approval; from
+                    deploying prod, reopens the approval when a commit changed something outside .dev/ since then
   release-decide R  the user's decision: --approve, or --reject --feedback ITEM… (a fixes milestone in the release)
   release-record  record a release (--version [--tag] --release R after its approval, or --hotfix T): its
                 milestones are no longer waiting for a release (writes .dev/releases/R/flow.json); the phase (conception, planning, construction, stable) is always derived
@@ -10777,7 +10778,8 @@ def pending_release(store: Store, mlist: list[dict]) -> dict:
             "waiting_for": building, "usability": (fresh("ux") if ui else "n/a") if pending else None,
             "docs": fresh("docs") if pending else None, "last": releases[-1] if releases else None,
             "count": len(releases), "release": cur["id"] if cur else None, "status": cur["status"] if cur else None,
-            "title": cur["title"] if cur else None}
+            "title": cur["title"] if cur else None,
+            **({"changed_since_submit": changes_since_submit(store, cur["id"])} if cur and cur["status"] == "deploying_prod" else {})}
 
 
 def lifecycle(store: Store) -> dict:
@@ -11087,19 +11089,58 @@ def _planned(store: Store, rid: str) -> dict:
     return release_status(store, rid)
 
 
+def changes_since_submit(store: Store, rid: str) -> list[str] | None:
+    """The commits that changed something outside .dev/ since the release candidate was submitted ("<sha7> <subject>",
+    newest first), None when git cannot tell. From the commit recorded at submission (3.42.0); an older submission has
+    only its time, so the commits after it count."""
+    g = (store.state.get("release_state") or {}).get(rid) or {}
+    sha, at = g.get("submitted_sha"), g.get("submitted_at")
+    if sha and _git(store, "cat-file", "-e", f"{sha}^{{commit}}") is not None:
+        out = _git(store, "log", "--format=%h %s", f"{sha}..HEAD", "--", ".", ":(exclude).dev")
+    elif at:
+        out = _git(store, "log", "--format=%h %s", f"--since={at}", "HEAD", "--", ".", ":(exclude).dev")
+    else:
+        return None
+    return None if out is None else [x for x in out.splitlines() if x.strip()]
+
+
 def cmd_release_submit(store: Store, a: argparse.Namespace) -> None:
     """Freeze a release candidate: every milestone of the release closed, the release review written; the release then waits
-    for the user's approval, the one human gate of construction (conventions.md §19)."""
+    for the user's approval, the one human gate of construction (conventions.md §19). An approved release (deploying
+    prod) takes a new candidate only when a commit changed something outside .dev/ since its submission (3.42.0): the
+    approval is reopened, kept in the history as `reopened`, and the release waits for the user's approval again."""
     store.load()
     st = _planned(store, a.release)
-    if st["status"] not in ("ready_for_review", "awaiting_approval"):
+    reopen = None
+    if st["status"] == "deploying_prod":
+        changed = changes_since_submit(store, a.release)
+        if not changed:
+            fail(f"{a.release} is deploying prod: approved" + (f" at {st['decided_at']}" if st.get("decided_at") else "")
+                 + (" and no commit outside .dev/ since its submission, so the approved candidate stands: deploy it and "
+                    "record it (/dev-kit:release)" if changed is not None else
+                    "; git cannot tell what changed since its submission, so the approved candidate stands"))
+        reopen = changed
+    elif st["status"] not in ("ready_for_review", "awaiting_approval"):
         fail(f"{a.release} is {st['status'].replace('_', ' ')}" + (f"; still open: {', '.join(st['open'])}" if st["open"] else ""))
     if a.review and not (store.root / a.review).exists():
         fail(f"release review not found: {a.review}")
     g = release_gate(store, a.release)
+    if reopen is not None:
+        g.setdefault("history", []).append({"at": now(), "event": "reopened", "approved_at": g.get("decided_at"),
+                                            "approved_sha": g.get("submitted_sha"), "review_doc": g.get("review_doc"),
+                                            "commits": reopen[:20]})
+        store.log(f"release {a.release} approval reopened: {len(reopen)} commit(s) outside .dev/ since its submission")
+        store.event("release_gate", scope=a.release, transition="reopen", commits=len(reopen))
+        f = (store.state.get("flags") or {}).get(flag_name(a.release))
+        if f and f.get("state") == "on":
+            print(f"warning: {flag_name(a.release)} is on: production already runs the approved candidate", file=sys.stderr)
     resumed = resume_ahead(store, a.release)
-    g.update(status="awaiting_approval", submitted_at=now(), review_doc=a.review or g.get("review_doc"))
-    g.setdefault("history", []).append({"at": now(), "event": "submitted", "review_doc": a.review})
+    head = _git(store, "rev-parse", "HEAD")
+    g.update(status="awaiting_approval", submitted_at=now(), submitted_sha=head, review_doc=a.review or g.get("review_doc"))
+    if reopen is not None:
+        g["decided_at"] = None
+    g.setdefault("history", []).append({"at": now(), "event": "submitted", "review_doc": a.review,
+                                        **({"sha": head} if head else {})})
     store.save()
     store.log(f"release {a.release} submitted for approval" + (f" ({a.review})" if a.review else ""))
     store.event("release_gate", scope=a.release, transition="submit")
@@ -11122,7 +11163,9 @@ def cmd_release_decide(store: Store, a: argparse.Namespace) -> None:
     store.load()
     st = _planned(store, a.release)
     if st["status"] != "awaiting_approval":
-        fail(f"{a.release} is {st['status'].replace('_', ' ')}, not awaiting approval")
+        fail(f"{a.release} is {st['status'].replace('_', ' ')}, not awaiting approval" + (
+            f"; a commit outside .dev/ since its submission? submit the new candidate: release-submit {a.release} "
+            "--review <path> (it reopens the approval)" if st["status"] == "deploying_prod" else ""))
     decision, feedback, ref = _decision_args(store, a)
     g = release_gate(store, a.release)
     record_wait(store, "release", g.get("submitted_at"), a.release)
